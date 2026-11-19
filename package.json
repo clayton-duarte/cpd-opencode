@@ -1,0 +1,27 @@
+{
+  "name": "cpd-opencode",
+  "version": "0.0.0",
+  "private": true,
+  "description": "CPD OpenCode UI surface experiments",
+  "type": "module",
+  "exports": {
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "vite build",
+    "dev": "vite build --watch",
+    "check": "tsc --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "solid-js": "1.9.19",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vite-plugin-solid": "2.11.10"
+  }
+}
