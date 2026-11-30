@@ -3,16 +3,28 @@ import { For, Index, Show, createEffect, createSignal, onCleanup } from "solid-j
 import type { ModelRef, Preferences, Role } from "./profiles"
 import { PlanBuild, type Settings as ServerSettings, type WorkflowState } from "./rpc"
 import {
-  completePreferences, draftFrom, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, workflowWarning,
+  completePreferences, draftFrom, errorMessage, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, settingsConnection, workflowWarning,
   type Draft, type InventoryModel,
 } from "./gui-state"
-
-const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error)
 
 export default Plugin.define({
   setup(ctx) {
     const ui = ctx.ui
     const [creating, setCreating] = createSignal(false)
+    const newPlan = async (session: NonNullable<ReturnType<typeof ctx.sessions.current>>) => {
+      const location = session.location
+      if (!location || creating()) return
+      setCreating(true)
+      try {
+        const result = await session.server.client.rpc(PlanBuild).newPlan({}, { location }) as WorkflowState
+        if (result.error) throw new Error(result.error)
+        ctx.tabs.open({ server: session.server.id, id: result.sessionID }, { focus: true })
+      } catch (error) {
+        ctx.toast.show({ title: "Could not create Plan", description: errorMessage(error), variant: "error" })
+      } finally {
+        setCreating(false)
+      }
+    }
     ctx.add(Command, (): Command => ({
       id: "new-plan",
       title: "New Plan",
@@ -21,26 +33,13 @@ export default Plugin.define({
       enabled: !!ctx.sessions.current()?.location && !creating(),
       run: async () => {
         const session = ctx.sessions.current()
-        const location = session?.location
-        if (!session || !location || creating()) return
-        setCreating(true)
-        try {
-          const result = await session.server.client.rpc(PlanBuild).newPlan({}, { location }) as WorkflowState
-          if (result.error) throw new Error(result.error)
-          ctx.tabs.open({ server: session.server.id, id: result.sessionID }, { focus: true })
-        } catch (error) {
-          ctx.toast.show({ title: "Could not create Plan", description: errorMessage(error), variant: "error" })
-        } finally {
-          setCreating(false)
-        }
+        if (session) await newPlan(session)
       },
     }))
 
     function Settings() {
-      // Pin the editing target. Switching tabs must never save one server's draft to another server.
-      const session = ctx.sessions.current()
-      const server = session?.server
-      const location = session?.location
+      // Pin the server, not a routed conversation or a client that can go stale.
+      const connection = settingsConnection(ctx.sessions.current(), () => ctx.client)
       const [draft, setDraft] = createSignal<Draft>()
       const [inventory, setInventory] = createSignal<readonly InventoryModel[]>([])
       const [baseline, setBaseline] = createSignal("")
@@ -58,12 +57,12 @@ export default Plugin.define({
         setError("")
       }
       const load = async () => {
-        if (!server || !location || loading() || saving()) return
+        if (loading() || saving()) return
         const request = ++revision
         setLoading(true)
         setError("")
         try {
-          const result = await server.client.rpc(PlanBuild).getSettings({}, { location }) as ServerSettings
+          const result = await connection.client().rpc(PlanBuild).getSettings({}, connection.options) as ServerSettings
           if (request !== revision) return
           const value = draftFrom(result.preferences)
           setInventory(result.models)
@@ -79,7 +78,7 @@ export default Plugin.define({
       void load()
       const save = async () => {
         const value = draft()
-        if (!value || !server || !location || saving() || loading()) return
+        if (!value || saving() || loading()) return
         const preferences = completePreferences(value)
         if (!preferences) { setError("Choose all four default models before saving."); return }
         setSaving(true)
@@ -87,7 +86,7 @@ export default Plugin.define({
         const request = ++revision
         try {
           // Validation and persistence belong to the server, not browser-only preferences.
-          const result = await server.client.rpc(PlanBuild).saveSettings({ preferences }, { location }) as ServerSettings
+          const result = await connection.client().rpc(PlanBuild).saveSettings({ preferences }, connection.options) as ServerSettings
           if (request !== revision) return
           const persisted = draftFrom(result.preferences)
           setDraft(persisted)
@@ -123,19 +122,16 @@ export default Plugin.define({
           actions={<ui.Button disabled={!dirty() || missingDefaults().length > 0 || saving() || loading()} onClick={() => void save()}>
             {saving() ? "Saving…" : "Save"}
           </ui.Button>}>
-          <Show when={!server || !location}>
-            <p>Open a project conversation, then reopen these settings to configure its server.</p>
-          </Show>
           <p role="status">{loading() ? "Loading…" : dirty() ? "Unsaved changes" : saved() ? "Saved" : ""}</p>
           <Show when={error()}><p role="alert">{error()}</p></Show>
-          <ui.Button disabled={!server || !location || saving() || loading() || dirty()} onClick={() => void load()}>
+          <ui.Button disabled={saving() || loading() || dirty()} onClick={() => void load()}>
             Refresh settings and model inventory
           </ui.Button>
           <Show when={dirty()}>
             <ui.Button disabled={saving() || loading()} onClick={() => void load()}>Discard unsaved changes</ui.Button>
           </Show>
           <Show when={draft()}>
-            <p>Server: {server?.name}. Unavailable selections are kept; no model is silently substituted.</p>
+            <p>Server: {connection.name}. Unavailable selections are kept; no model is silently substituted.</p>
             <Show when={missingDefaults().length > 0}>
               <p role="status">Choose all four defaults to enable Save. Missing: {missingDefaults().map((role) => roleNames[role]).join(", ")}.</p>
             </Show>
@@ -228,7 +224,7 @@ export default Plugin.define({
           if (request === revision) { setState(undefined); setError(errorMessage(error)) }
         }
       }
-      const action = async (method: "implement" | "backToPlan" | "startPlan") => {
+      const action = async (method: "implement" | "backToPlan") => {
         const location = session.location
         if (!location || pending() || disposed) return
         setPending(true)
@@ -308,8 +304,9 @@ export default Plugin.define({
             run: () => void action("backToPlan"),
           }
           if (value.phase === "unmanaged") return {
-            label: "Start Plan (empty conversation only)", title: "Start Plan only if this conversation has no messages",
-            run: value.busy ? undefined : () => void action("startPlan"),
+            label: creating() ? "Creating Plan…" : "New Plan",
+            title: "Create a separate planning conversation for this project. This conversation is unchanged.",
+            run: creating() ? undefined : () => void newPlan(session),
           }
           return { label: "Planning", title: `Implementation model: ${implementation}` }
         },

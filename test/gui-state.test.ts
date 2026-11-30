@@ -1,8 +1,52 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { completePreferences, draftFrom, modelKey, modelOptions, recoveryAction, workflowWarning } from "../src/gui-state.ts"
+import { completePreferences, draftFrom, errorMessage, modelKey, modelOptions, recoveryAction, settingsConnection, workflowWarning } from "../src/gui-state.ts"
 
 const model = { providerID: "provider", id: "model" }
+
+test("global Settings can load and save without a mounted conversation", async () => {
+  const calls: unknown[] = []
+  const client = {
+    async getSettings(options?: unknown) { calls.push(["load", options]); return { preferences: null, models: [] } },
+    async saveSettings(preferences: unknown, options?: unknown) { calls.push(["save", preferences, options]) },
+  }
+  const connection = settingsConnection(undefined, () => client)
+  assert.equal(connection.name, "Desktop server")
+  await connection.client().getSettings(connection.options)
+  await connection.client().saveSettings({ version: 1 }, connection.options)
+  assert.deepEqual(calls, [["load", undefined], ["save", { version: 1 }, undefined]])
+})
+
+test("Settings pins a remote server/location and reads its refreshed client", () => {
+  const desktop = { id: "desktop" }
+  const server = { name: "Remote", client: { id: "remote-before-reconnect" } }
+  const session = { server, location: { directory: "/work/repo" } }
+  const connection = settingsConnection(session, () => desktop)
+  assert.equal(connection.client().id, "remote-before-reconnect")
+  assert.deepEqual(connection.options, { location: session.location })
+  server.client = { id: "remote-after-reconnect" }
+  assert.equal(connection.client().id, "remote-after-reconnect")
+  assert.equal(connection.name, "Remote")
+})
+
+test("global Settings uses the current Desktop client after reconnection", () => {
+  let client = { id: "before" }
+  const connection = settingsConnection(undefined, () => client)
+  client = { id: "after" }
+  assert.equal(connection.client().id, "after")
+})
+
+test("RPC errors expose actionable messages instead of object coercion", () => {
+  assert.equal(errorMessage(new Error("Could not connect")), "Could not connect")
+  assert.equal(errorMessage({ _tag: "RpcError", type: "rpc.internal_error", message: "Configure Plan & Build models first." }), "Configure Plan & Build models first.")
+  assert.equal(errorMessage({ error: { message: "The plan is not ready." } }), "The plan is not ready.")
+  assert.equal(errorMessage({ cause: { message: "Server unavailable" } }), "Server unavailable")
+  assert.equal(errorMessage("Request cancelled"), "Request cancelled")
+  const cyclic: Record<string, unknown> = { requestHeaders: { Authorization: "private" } }
+  cyclic.cause = cyclic
+  assert.match(errorMessage(cyclic), /Check the server connection/)
+  assert.ok(!errorMessage(cyclic).includes("private"))
+})
 
 test("failed Start Plan remains recoverable in planning after reload", () => {
   const failedStartPlan = {

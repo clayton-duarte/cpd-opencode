@@ -7,6 +7,33 @@ export const roleNames: Record<Role, string> = {
 export type InventoryModel = { providerID: string; id: string; name: string; variants?: readonly string[] }
 export type Draft = { version: 1; defaults: Partial<Profile>; rules: Preferences["rules"] }
 
+export function settingsConnection<Client, Location>(
+  session: { server: { name: string; readonly client: Client }; location?: Location } | undefined,
+  desktopClient: () => Client,
+) {
+  // Settings is a global route: a mounted conversation may no longer exist.
+  const server = session?.server
+  const location = session?.location
+  return {
+    client: () => server ? server.client : desktopClient(),
+    options: location ? { location } : undefined,
+    name: server?.name ?? "Desktop server",
+  }
+}
+
+export function errorMessage(error: unknown): string {
+  const seen = new Set<unknown>()
+  const message = (value: unknown): string | undefined => {
+    if (typeof value === "string") return value.trim() || undefined
+    if (!value || typeof value !== "object" || seen.has(value)) return
+    seen.add(value)
+    const record = value as Record<string, unknown>
+    if (typeof record.message === "string" && record.message.trim()) return record.message
+    return message(record.error) ?? message(record.cause)
+  }
+  return message(error) ?? "Plan & Build request failed. Check the server connection and try again."
+}
+
 export function recoveryAction(view: { recoveryRequired: boolean; busy: boolean }) {
   if (!view.recoveryRequired) return
   return {

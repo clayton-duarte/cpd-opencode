@@ -69,10 +69,13 @@ calls retain the child's stored model, including after preferences change.
 Helpers currently have only `read`, `glob` and `grep`, not shell or web tools;
 configured sensitive-read restrictions remain in force.
 
-The current Desktop settings editor and New Plan command require a mounted
-project conversation. Cross-location RPC is rejected; use the target
-conversation's server and location. These constraints need real Desktop testing
-before installation is enabled.
+The settings editor works on the global Settings route using the Desktop server
+when no conversation is mounted. When opened with a conversation context it pins
+that server/location for the edit, while reading the current client after
+reconnect. The New Plan command and composer action create a separate planning
+conversation in the current project; they leave the existing conversation alone.
+Cross-location workflow RPC is rejected; use the target conversation's server and
+location. These behaviors still need real Desktop interaction checks.
 
 ## Delivery
 
