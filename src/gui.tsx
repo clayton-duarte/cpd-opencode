@@ -3,7 +3,7 @@ import { For, Index, Show, createEffect, createSignal, onCleanup } from "solid-j
 import type { ModelRef, Preferences, Role } from "./profiles"
 import { PlanBuild, type Settings as ServerSettings, type WorkflowState } from "./rpc"
 import {
-  completePreferences, draftFrom, modelKey, modelLabel, modelOptions, roleNames, roles,
+  completePreferences, draftFrom, modelKey, modelLabel, modelOptions, roleNames, roles, workflowWarning,
   type Draft, type InventoryModel,
 } from "./gui-state"
 
@@ -265,6 +265,23 @@ export default Plugin.define({
       const recover = () => void refresh()
       window.addEventListener("focus", recover)
       onCleanup(() => window.removeEventListener("focus", recover))
+      // Keep persisted workflow failures visible after reload/focus without hiding recovery actions.
+      onCleanup(ctx.add(ComposerPill, {
+        id: "plan-build-warning",
+        show: (input) => {
+          if (input.session.key !== key) return
+          const warning = workflowWarning(state())
+          if (!warning) return
+          return {
+            ...warning,
+            rows: [
+              { id: "error", label: warning.title, detail: "Use the workflow action to retry or return to Plan." },
+              { id: "refresh", label: "Refresh workflow state", run: () => void refresh() },
+              { id: "settings", label: "Open Plan & Build settings", run: () => ctx.layout.settings("plan-build") },
+            ],
+          }
+        },
+      }))
       onCleanup(ctx.add(ComposerPill, {
         id: "plan-build",
         show: (input) => {
@@ -287,7 +304,7 @@ export default Plugin.define({
             run: () => void action("backToPlan"),
           }
           if (value.phase === "unmanaged") return {
-            label: "Start Plan", title: "Explicitly start Plan in this empty conversation",
+            label: "Start Plan (empty conversation only)", title: "Start Plan only if this conversation has no messages",
             run: value.busy ? undefined : () => void action("startPlan"),
           }
           return { label: "Planning", title: `Implementation model: ${implementation}` }

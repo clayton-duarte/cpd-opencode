@@ -7,6 +7,15 @@ export const roleNames: Record<Role, string> = {
 export type InventoryModel = { providerID: string; id: string; name: string; variants?: readonly string[] }
 export type Draft = { version: 1; defaults: Partial<Profile>; rules: Preferences["rules"] }
 
+export function workflowWarning(state: { error?: string } | undefined) {
+  if (!state?.error) return
+  return {
+    label: "Plan & Build needs attention",
+    title: state.error,
+    tone: "warning" as const,
+  }
+}
+
 export function draftFrom(preferences: Preferences | null): Draft {
   return preferences ? structuredClone(preferences) : { version: 1, defaults: {}, rules: [] }
 }

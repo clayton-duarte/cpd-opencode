@@ -1,8 +1,22 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { completePreferences, draftFrom, modelKey, modelOptions } from "../src/gui-state.ts"
+import { completePreferences, draftFrom, modelKey, modelOptions, workflowWarning } from "../src/gui-state.ts"
 
 const model = { providerID: "provider", id: "model" }
+
+test("workflow failures remain visible in refreshed state, independent of phase recovery controls", () => {
+  const failed = { phase: "building", error: "Model unavailable. Choose another implementation model." }
+  const warning = workflowWarning(failed)
+  assert.equal(warning?.title, failed.error)
+  assert.equal(warning?.tone, "warning")
+  // A new response object after reload/focus must retain the same warning.
+  assert.deepEqual(workflowWarning(structuredClone(failed)), warning)
+  const planning = { ...failed, phase: "planning" }
+  assert.deepEqual(workflowWarning(planning), warning)
+  assert.equal(workflowWarning(undefined), undefined)
+  assert.equal(workflowWarning({}), undefined)
+  assert.equal(workflowWarning({ error: "" }), undefined)
+})
 
 test("new settings require four deliberate choices, without inventory fallback", () => {
   const draft = draftFrom(null)
