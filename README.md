@@ -1,37 +1,16 @@
 # CPD for OpenCode
 
-A minimal OpenCode plugin experiment for continuity, focused conversations and pragmatic task delivery.
+This repository is reserved for a future OpenCode client fork. That fork is not
+implemented; no client-fork or upstream changes are included here.
 
-## Approach
+## Plan & Build handoff
 
-Reuse OpenCode's built-in capabilities first. Add only what real use shows is missing, preserving CPD's essence without rebuilding a harness or inheriting CPD v0's machinery.
+The authoritative home for all Plan & Build plugin source, tests, documentation
+and CI is [opencode-config/packages/plan-build](https://github.com/clayton-duarte/opencode-config/tree/main/packages/plan-build),
+with the source import pending in [opencode-config PR #20](https://github.com/clayton-duarte/opencode-config/pull/20).
+Delivery tracking continues in [opencode-config #24](https://github.com/clayton-duarte/opencode-config/issues/24).
 
-## Status
-
-The first implementation is **Plan & Build**, package/plugin ID `cpd-plan-build`.
-It is under development, not a deployed or Desktop-verified release. It does not
-replace UI Surface Map, whose existing plugin identity is `cpd-opencode`.
-
-Plan and Build are primary agents with separate machine-local model choices. Quick
-and Deep are generic read-only helpers; the primary chooses whether to delegate
-and gives each helper its assignment. Scouting, research and review are tasks,
-not extra agent roles.
-
-See [the implementation plan](docs/plan-build.md) for scope, tracking and rollout
-gates.
-
-## Development
-
-Requires Node 22.19+ (CI uses Node 24). The project uses npm's default peer
-dependency resolution, regardless of machine-global npm settings.
-
-```sh
-npm ci --ignore-scripts
-npm test
-npm run check
-npm run build
-```
-
-The official GUI build preset produces `dist/gui-experimental.cjs`. Both the
-server and GUI use the pinned OpenCode plugin SDK. Changes to experimental host
-APIs require compatibility testing against the installed Desktop release.
+Historical provenance: [PR #5](https://github.com/clayton-duarte/cpd-opencode/pull/5)
+introduced the plugin here in commit `16b8a04429d5193ef6b78bc8e65d569f9fc775b9`.
+That implementation remains in Git history, not as an active package in this
+repository.
