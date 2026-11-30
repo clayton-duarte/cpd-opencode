@@ -1,6 +1,7 @@
-# CPD for OpenCode
+# CPD OpenCode fork
 
-This repository is reserved for a future OpenCode client fork. That fork is not
+This repository is exclusively for the future OpenCode fork, not shared configs
+or plugins. That fork is not
 implemented; no client-fork or upstream changes are included here.
 
 ## Plan & Build handoff
