@@ -46,6 +46,35 @@ Missing models block the affected operation; there is no cross-provider fallback
 
 These are implementation constraints, not permission to change upstream.
 
+## Development implementation
+
+The plugin owns `cpd-plan`, `cpd-build`, `cpd-quick` and `cpd-deep`. Its primary
+agents preserve the built-in agents' configured prompts and permissions, adding
+workflow guidance at request assembly rather than replacing the provider prompt.
+Native conversations remain unmanaged unless explicitly started through the
+plugin; saving preferences never automatically switches them.
+
+Settings are server-owned at
+`$XDG_CONFIG_HOME/cpd-plan-build/preferences.json` (default
+`~/.config/cpd-plan-build/preferences.json`). Atomic writes let project instances
+read one settings file on that server. Each remote server has its own settings.
+Workflow recovery uses plugin storage; recovered ready signals are revoked and
+uncertain implementation admissions are never replayed.
+
+To support cross-provider model choices without modifying the parent, managed
+primaries use the `cpd_quick` and `cpd_deep` delegation tools. Each creates a child
+with an explicit model and persisted launch provenance, waits for its result and
+returns findings to the primary. This is a synchronous tool wrapper, not native
+background-report delivery. Running children retain their launch selections;
+new launches resolve current project settings. Direct delegation to these helper
+agent IDs is blocked because it lacks pinned provenance. Helpers currently have
+only `read`, `glob` and `grep`, not shell or web tools.
+
+The current Desktop settings editor and New Plan command require a mounted
+project conversation. Cross-location RPC is rejected; use the target
+conversation's server and location. These constraints need real Desktop testing
+before installation is enabled.
+
 ## Delivery
 
 | Task | Issue |
