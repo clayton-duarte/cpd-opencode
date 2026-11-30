@@ -7,6 +7,14 @@ export const roleNames: Record<Role, string> = {
 export type InventoryModel = { providerID: string; id: string; name: string; variants?: readonly string[] }
 export type Draft = { version: 1; defaults: Partial<Profile>; rules: Preferences["rules"] }
 
+export function recoveryAction(view: { recoveryRequired: boolean; busy: boolean }) {
+  if (!view.recoveryRequired) return
+  return {
+    label: view.busy ? "Stop work and recover Plan" : "Recover Plan",
+    title: "Restore Plan without submitting a prompt or undoing changes already made.",
+  }
+}
+
 export function workflowWarning(state: { error?: string } | undefined) {
   if (!state?.error) return
   return {

@@ -3,7 +3,7 @@ import { For, Index, Show, createEffect, createSignal, onCleanup } from "solid-j
 import type { ModelRef, Preferences, Role } from "./profiles"
 import { PlanBuild, type Settings as ServerSettings, type WorkflowState } from "./rpc"
 import {
-  completePreferences, draftFrom, modelKey, modelLabel, modelOptions, roleNames, roles, workflowWarning,
+  completePreferences, draftFrom, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, workflowWarning,
   type Draft, type InventoryModel,
 } from "./gui-state"
 
@@ -295,6 +295,8 @@ export default Plugin.define({
           const value = state()
           if (!value) return
           if (pending()) return { label: "Updating Plan & Build…" }
+          const recovery = recoveryAction(value)
+          if (recovery) return { ...recovery, run: () => void action("backToPlan") }
           const implementation = value.implementationModel ? modelLabel(value.implementationModel) : "not configured"
           if (value.phase === "ready") return {
             label: `Implement — ${implementation}`, title: `Implement ready plan with ${implementation}`,
