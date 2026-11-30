@@ -34,6 +34,14 @@ Clients connected to the same remote server share its choices. Plugin settings
 are not synced between machines, and provider credentials remain in OpenCode.
 There is no automatic provider choice or cross-provider fallback.
 
+Settings shows tabs from OpenCode's existing server connections; it does not
+discover SSH hosts or create connections. Each tab reads only that server's model
+inventory and preferences. Switching asks before discarding unsaved edits, and is
+blocked while saving. Offline servers or a missing backend plugin produce an
+explicit error, never a fallback to the local server. Install the shared plugin
+on each target server before configuring it. Real Desktop/SSH interaction remains
+an acceptance check, not an outcome established by unit tests.
+
 Existing version-1 `rules` data is preserved on read/write for compatibility but
 is no longer applied; the routing controls are removed from Settings. Existing
 four-role choices and explicit efforts remain unchanged. Canonical project paths
