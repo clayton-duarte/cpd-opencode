@@ -1,4 +1,5 @@
 import type { ModelRef, Preferences, Profile, Role } from "./profiles"
+import type { Phase } from "./workflow"
 
 export const roles: Role[] = ["plan", "build", "quick", "deep"]
 export const roleNames: Record<Role, string> = {
@@ -6,6 +7,13 @@ export const roleNames: Record<Role, string> = {
 }
 export type InventoryModel = { providerID: string; id: string; name: string; variants?: readonly string[] }
 export type Draft = { version: 1; defaults: Partial<Profile>; rules: Preferences["rules"] }
+
+export function workflowAction(phase: Phase) {
+  if (phase === "ready") return "implement"
+  if (phase === "building") return "backToPlan"
+  if (phase === "unmanaged") return "newPlan"
+  // Planning is already visible in the composer agent selector; no inert action pill.
+}
 
 export function settingsConnection<Client, Location>(
   session: { server: { name: string; readonly client: Client }; location?: Location } | undefined,

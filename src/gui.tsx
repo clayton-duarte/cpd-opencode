@@ -1,9 +1,9 @@
 import { Command, ComposerPill, Plugin, SettingsPage, createKeyed } from "@opencode/plugin/gui"
-import { For, Index, Show, createEffect, createSignal, onCleanup } from "solid-js"
-import type { ModelRef, Preferences, Role } from "./profiles"
+import { For, Show, createEffect, createSignal, onCleanup } from "solid-js"
+import type { ModelRef, Role } from "./profiles"
 import { PlanBuild, type Settings as ServerSettings, type WorkflowState } from "./rpc"
 import {
-  completePreferences, draftFrom, effortOptions, errorMessage, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, selectEffort, selectModel, settingsConnection, workflowWarning,
+  completePreferences, draftFrom, effortOptions, errorMessage, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, selectEffort, selectModel, settingsConnection, workflowAction, workflowWarning,
   type Draft, type InventoryModel,
 } from "./gui-state"
 
@@ -99,7 +99,7 @@ export default Plugin.define({
           if (request === revision) setSaving(false)
         }
       }
-      function ModelSelect(props: { label: string; value?: ModelRef; inherit?: boolean; change(value?: ModelRef): void }) {
+      function ModelSelect(props: { label: string; value?: ModelRef; change(value?: ModelRef): void }) {
         const options = () => modelOptions(inventory(), props.value)
         const [picking, setPicking] = createSignal(false)
         const effort = () => effortOptions(inventory(), props.value)
@@ -111,14 +111,13 @@ export default Plugin.define({
             const choices = options().filter((option) => !option.unavailable).map(({ title, description, group, value }) => ({
               title, description, group, value,
             }))
-            if (props.inherit) choices.unshift({ title: "Inherit", description: "Use the less-specific model and effort", group: "Override", value: "" })
             const value = await ctx.dialogs.select({
               title: `${props.label} — model`,
               placeholder: "Search models or providers",
               options: choices,
               current: modelKey(props.value),
             })
-            if (value === undefined) return // Dismissal is not an inheritance/reset choice.
+            if (value === undefined) return // Dismissal does not clear the saved model.
             props.change(selectModel(props.value, options().find((option) => option.value === value)?.ref))
           } catch (error) {
             setError(errorMessage(error))
@@ -129,13 +128,13 @@ export default Plugin.define({
         return (
           <div style={{ display: "flex", gap: "12px", "align-items": "center", "flex-wrap": "wrap" }}>
             <ui.Button disabled={saving() || loading()} busy={picking()} onClick={() => void pick()}>
-              {selected() ? `${selected()!.title} · ${selected()!.group}` : props.inherit ? "Inherit" : "Choose a model…"}
+              {selected() ? `${selected()!.title} · ${selected()!.group}` : "Choose a model…"}
             </ui.Button>
             <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
               <span>Effort</span>
               <ui.Select label={`${props.label} effort`} options={effort()}
                 value={props.value ? props.value.variant ?? "" : undefined}
-                placeholder={props.inherit ? "Inherited" : "Provider default"}
+                placeholder="Provider default"
                 disabled={!props.value || saving() || loading() || picking()}
                 invalid={effort().some((option) => option.value === props.value?.variant && option.unavailable)}
                 onChange={(value) => props.change(selectEffort(props.value, value))} />
@@ -146,11 +145,9 @@ export default Plugin.define({
       const updateDefault = (role: Role, model?: ModelRef) => edit((value) => ({
         ...value, defaults: { ...value.defaults, [role]: model },
       }))
-      const updateRule = (id: string, update: (rule: Preferences["rules"][number]) => Preferences["rules"][number]) =>
-        edit((value) => ({ ...value, rules: value.rules.map((rule) => rule.id === id ? update(rule) : rule) }))
       return (
         <ui.SettingsLayout title="Plan & Build"
-          description="Choose role models and project overrides. Credentials stay with OpenCode providers."
+          description="Choose role models for this machine. Credentials stay with OpenCode providers."
           actions={<ui.Button disabled={!dirty() || missingDefaults().length > 0 || saving() || loading()} onClick={() => void save()}>
             {saving() ? "Saving…" : "Save"}
           </ui.Button>}>
@@ -164,6 +161,10 @@ export default Plugin.define({
           </Show>
           <Show when={draft()}>
             <p>Server: {connection.name}. Unavailable selections are kept; no model is silently substituted.</p>
+            <p>These choices apply to every project on this server. They are stored locally, not synced to your other machines.</p>
+            <Show when={(draft()?.rules.length ?? 0) > 0}>
+              <p role="status">Earlier project overrides are retained in storage for compatibility but are not applied. This machine's models are used for every project.</p>
+            </Show>
             <Show when={missingDefaults().length > 0}>
               <p role="status">Choose all four defaults to enable Save. Missing: {missingDefaults().map((role) => roleNames[role]).join(", ")}.</p>
             </Show>
@@ -171,7 +172,7 @@ export default Plugin.define({
               <p>No models available. Connect or enable a provider on this server, then refresh.</p>
             </Show>
             <p>Effort is optional. Provider default leaves the model's configured defaults unchanged.</p>
-            <ui.SettingsSection title="Default models">
+            <ui.SettingsSection title="Models for this machine">
               <For each={roles}>{(role) =>
                 <ui.SettingsRow id={`default-${role}`} title={roleNames[role]}>
                   <ModelSelect label={`${roleNames[role]} default model`} value={draft()?.defaults[role]}
@@ -179,50 +180,6 @@ export default Plugin.define({
                 </ui.SettingsRow>
               }</For>
             </ui.SettingsSection>
-            <ui.SettingsSection title="Folder and exact-repository rules"
-              footer={<ui.Button disabled={saving() || loading()} onClick={() => edit((value) => ({
-                ...value, rules: [...value.rules, { id: crypto.randomUUID(), kind: "folder", path: "", models: {} }],
-              }))}>Add rule</ui.Button>}>
-              <ui.SettingsRow id="rules" title="Project routing"
-                description="Folder rules cover descendants; repository rules match the exact canonical repository. Inherit keeps the less-specific choice." />
-            </ui.SettingsSection>
-            <Index each={draft()?.rules}>{(rule, index) =>
-              <ui.SettingsSection title={`Rule ${index + 1}`}>
-                <ui.SettingsRow title="Match">
-                  <select aria-label={`Rule ${index + 1} kind`} value={rule().kind} disabled={saving() || loading()}
-                    onChange={(event) => {
-                      const kind = event.currentTarget.value === "repo" ? "repo" : "folder"
-                      updateRule(rule().id, (value) => ({ ...value, kind }))
-                    }}>
-                    <option value="folder">Folder and descendants</option>
-                    <option value="repo">Exact repository</option>
-                  </select>
-                </ui.SettingsRow>
-                <ui.SettingsRow title="Path" description="Absolute path on the selected server">
-                  <input aria-label={`Rule ${index + 1} path`} value={rule().path} disabled={saving() || loading()}
-                    onInput={(event) => {
-                      const path = event.currentTarget.value
-                      updateRule(rule().id, (value) => ({ ...value, path }))
-                    }} />
-                </ui.SettingsRow>
-                <For each={roles}>{(role) =>
-                  <ui.SettingsRow title={roleNames[role]}>
-                    <ModelSelect label={`Rule ${index + 1} ${roleNames[role]} model`} inherit value={rule().models[role]}
-                      change={(model) => updateRule(rule().id, (value) => {
-                        const models = { ...value.models }
-                        if (model) models[role] = model
-                        else delete models[role]
-                        return { ...value, models }
-                      })} />
-                  </ui.SettingsRow>
-                }</For>
-                <ui.SettingsRow title="Remove rule">
-                  <ui.Button disabled={saving() || loading()} onClick={() => edit((value) => ({
-                    ...value, rules: value.rules.filter(({ id }) => id !== rule().id),
-                  }))}>Remove rule {index + 1}</ui.Button>
-                </ui.SettingsRow>
-              </ui.SettingsSection>
-            }</Index>
           </Show>
         </ui.SettingsLayout>
       )
@@ -231,7 +188,6 @@ export default Plugin.define({
       id: "plan-build", title: "Plan & Build", icon: "settings-gear",
       entries: [
         ...roles.map((role) => ({ id: `default-${role}`, title: `${roleNames[role]} model`, keywords: "plan build defaults" })),
-        { id: "rules", title: "Folder and repository rules", keywords: "project overrides inherit" },
       ],
       render: () => <Settings />,
     })
@@ -327,21 +283,22 @@ export default Plugin.define({
           const recovery = recoveryAction(value)
           if (recovery) return { ...recovery, run: () => void action("backToPlan") }
           const implementation = value.implementationModel ? modelLabel(value.implementationModel) : "not configured"
-          if (value.phase === "ready") return {
+          const nextAction = workflowAction(value.phase)
+          if (nextAction === "implement") return {
             label: `Implement — ${implementation}`, title: `Implement ready plan with ${implementation}`,
             run: value.busy ? undefined : () => void action("implement"),
           }
-          if (value.phase === "building") return {
+          if (nextAction === "backToPlan") return {
             label: value.busy ? "Stop build and return to Plan" : "Back to Plan",
             title: `Implementation: ${implementation}. Return to Plan without submitting a prompt.`,
             run: () => void action("backToPlan"),
           }
-          if (value.phase === "unmanaged") return {
+          if (nextAction === "newPlan") return {
             label: creating() ? "Creating Plan…" : "New Plan",
             title: "Create a separate planning conversation for this project. This conversation is unchanged.",
             run: creating() ? undefined : () => void newPlan(session),
           }
-          return { label: "Planning", title: `Implementation model: ${implementation}` }
+          return undefined
         },
       }))
     })

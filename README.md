@@ -12,7 +12,7 @@ The first implementation is **Plan & Build**, package/plugin ID `cpd-plan-build`
 It is under development, not a deployed or Desktop-verified release. It does not
 replace UI Surface Map, whose existing plugin identity is `cpd-opencode`.
 
-Plan and Build are primary agents with separate project-selected models. Quick
+Plan and Build are primary agents with separate machine-local model choices. Quick
 and Deep are generic read-only helpers; the primary chooses whether to delegate
 and gives each helper its assignment. Scouting, research and review are tasks,
 not extra agent roles.

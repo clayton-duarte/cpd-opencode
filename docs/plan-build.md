@@ -13,25 +13,31 @@ Model selection uses the native searchable dialog, grouped by provider, with one
 entry per model. Effort has a separate native Select control. **Provider default**
 is the initial effort choice and saves no `variant` override. Explicit saved
 efforts are preserved; choosing a different model resets effort to its provider
-default. An inherited role inherits both model and effort until a model override
-is selected.
+default. During planning, the composer shows `Cpd-Plan`; there is no inert
+Planning action pill. Type and send the task to begin; Implement appears only
+after a successfully completed, explicitly ready plan.
 
 Helpers start in child conversations and report to the primary. They are
 read-only, including shell restrictions, and cannot recursively delegate. Their
 model choices never change the parent conversation's model.
 
-## Project profiles
+## Machine-local model choices
 
-The project canonical checkout is the routing identity even when a worktree is
-elsewhere. Resolve defaults, component-matching folder rules (least to most
-specific), then an exact-repository override. A rule overrides only the roles it
-specifies. All four roles follow the project's routing. Credentials remain with
-OpenCode; plugin preferences contain provider/model references only.
+The user's 2026-11-30 decision replaces earlier folder/repository routing:
+Mac Pro is work-only and uses its selected Bifrost models. Other machines are
+personal-only and use their locally selected available models. Folder layout
+(`~/work`, `~/personal`, or a shared `~/projects`) has no effect on selection.
 
-Work and personal folder paths and provider IDs are user settings, not built-in
-constants. In particular, the requested personal provider's name needs confirming
-from the installed inventory; do not interpret “openapi” as “OpenAI” implicitly.
-Missing models block the affected operation; there is no cross-provider fallback.
+All four roles use the preferences on the OpenCode server machine/user account.
+The Desktop Settings page is an editor, not a separate client-side profile.
+Clients connected to the same remote server share its choices. Plugin settings
+are not synced between machines, and provider credentials remain in OpenCode.
+There is no automatic provider choice or cross-provider fallback.
+
+Existing version-1 `rules` data is preserved on read/write for compatibility but
+is no longer applied; the routing controls are removed from Settings. Existing
+four-role choices and explicit efforts remain unchanged. Canonical project paths
+still identify workflow locations, not model profiles.
 
 ## Supported API boundaries
 
@@ -46,10 +52,8 @@ Missing models block the affected operation; there is no cross-provider fallback
   implementation prompt after a failed selection.
 - Use the target session's server and location for RPC. A plugin instance's
   location is not the location of every session it can inspect.
-- Cross-provider routing belongs in location-specific agent configuration.
-  The experimental request-time model override is restricted to one provider.
-- Verify server storage scope and synchronization across locations before
-  claiming global settings work across projects.
+- Helper launch routing sets an explicit model through the native subagent
+  input. The experimental request-time model override is restricted to one provider.
 
 These are implementation constraints, not permission to change upstream.
 
@@ -70,7 +74,7 @@ uncertain implementation admissions are never replayed.
 
 To support cross-provider model choices without modifying the parent, a tool
 hook routes native `subagent` launches targeting `cpd-quick` or `cpd-deep` to the
-current project-selected model. OpenCode still owns permission checks,
+current machine-selected model. OpenCode still owns permission checks,
 session-rule inheritance, background execution and completion reports. Follow-up
 calls retain the child's stored model, including after preferences change.
 Helpers currently have only `read`, `glob` and `grep`, not shell or web tools;
@@ -111,8 +115,8 @@ workflow. Before live enablement, verify:
 3. Clarification and failed turns never enable Implement as a completed plan.
 4. Duplicate clicks and failed switches cannot enqueue duplicate or wrong-model
    implementation turns; stopping Build completes before returning to Plan.
-5. All roles respect work/personal boundaries, repo overrides and external
-   worktrees; unavailable models never trigger fallback.
+5. All roles use the server machine's saved choices regardless of project path;
+   separate machines keep independent settings and unavailable models never fall back.
 6. Helpers cannot edit, run arbitrary shell, or launch more helpers.
 7. Settings persist and synchronize across project locations without mutating
    running conversations.

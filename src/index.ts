@@ -5,7 +5,7 @@ import { mkdir, readFile, rename, writeFile, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { randomUUID } from "node:crypto"
-import { validatePreferences, resolveProfile, type ModelRef, type Preferences } from "./profiles.ts"
+import { validatePreferences, type ModelRef, type Preferences } from "./profiles.ts"
 import { PlanBuild, type Settings } from "./rpc.ts"
 import { agents, createWorkflow, type WorkflowRecord } from "./workflow.ts"
 
@@ -88,10 +88,12 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
         throw new Error(`Unavailable model or variant: ${ref.providerID}/${ref.id}${ref.variant ? `#${ref.variant}` : ""}. No fallback was selected.`)
       }
     }
-    const getProfile = async (directory: string) => {
+    const getProfile = async (_directory: string) => {
       const preferences = await store.read()
       if (!preferences) throw new Error("Configure Plan & Build models first.")
-      return resolveProfile(preferences, directory)
+      // Model choices belong to this server/machine, regardless of repository path.
+      // Version-1 rules remain stored for compatibility, but no longer route requests.
+      return preferences.defaults
     }
     const localSession = async (sessionID: string) => {
       const session = await ctx.session.get({ sessionID })

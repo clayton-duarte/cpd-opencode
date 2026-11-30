@@ -244,6 +244,41 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = [], sub
   }
 }
 
+test("machine choices are independent and legacy path rules never override them", async () => {
+  const work = await adapter()
+  const personal = await adapter()
+  try {
+    const selected = (providerID: string): Preferences => ({
+      version: 1,
+      defaults: Object.fromEntries(["plan", "build", "quick", "deep"].map(role =>
+        [role, { providerID, id: `${providerID}-${role}` }])) as Preferences["defaults"],
+      rules: [],
+    })
+    const workChoices = selected("bifrost")
+    workChoices.rules = [{
+      id: "legacy", kind: "repo", path: "/canonical",
+      models: { plan: { providerID: "unavailable-personal-provider", id: "must-not-be-used" } },
+    }]
+    const personalChoices = selected("openai")
+    for (const ref of Object.values(workChoices.defaults)) work.addInventory(ref.id, ref.providerID)
+    for (const ref of Object.values(personalChoices.defaults)) personal.addInventory(ref.id, ref.providerID)
+    await work.rpc.saveSettings({ preferences: workChoices })
+    await personal.rpc.saveSettings({ preferences: personalChoices })
+    await work.rpc.newPlan({})
+    await personal.rpc.newPlan({})
+    assert.deepEqual(work.launches[0].model, workChoices.defaults.plan)
+    assert.deepEqual(personal.launches[0].model, personalChoices.defaults.plan)
+    assert.deepEqual((await work.rpc.getSettings({})).preferences, workChoices)
+    assert.deepEqual((await personal.rpc.getSettings({})).preferences, personalChoices)
+    personal.removeInventory(personalChoices.defaults.plan.id)
+    await assert.rejects(personal.rpc.newPlan({}), { type: "action_failed", message: /Unavailable model/ })
+    assert.equal(personal.launches.length, 1)
+  } finally {
+    await work.cleanup()
+    await personal.cleanup()
+  }
+})
+
 test("every RPC method declares an empty-data actionable error", () => {
   for (const method of Object.values(PlanBuild.methods)) {
     assert.deepEqual(method.errors, { action_failed: { type: "object", additionalProperties: false } })

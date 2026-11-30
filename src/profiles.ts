@@ -10,6 +10,7 @@ export type Profile = Record<Role, ModelRef>;
 export interface Preferences {
   version: 1;
   defaults: Profile;
+  /** Legacy v1 data retained on read/write; runtime model choices are machine-local. */
   rules: Array<{
     id: string;
     kind: "folder" | "repo";
@@ -124,6 +125,7 @@ function contains(folder: string, directory: string): boolean {
 }
 
 /**
+ * Legacy v1 resolver. The plugin runtime no longer uses path-based model routing.
  * The caller supplies the canonical checkout directory, NOT a worktree directory.
  * No filesystem, Git, symlink or credential lookup occurs here.
  * Whole ModelRefs replace per role; provider/model/variant fields never cross-merge.

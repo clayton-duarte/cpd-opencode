@@ -1,8 +1,15 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { completePreferences, draftFrom, effortOptions, errorMessage, modelKey, modelOptions, recoveryAction, selectEffort, selectModel, settingsConnection, workflowWarning } from "../src/gui-state.ts"
+import { completePreferences, draftFrom, effortOptions, errorMessage, modelKey, modelOptions, recoveryAction, selectEffort, selectModel, settingsConnection, workflowAction, workflowWarning } from "../src/gui-state.ts"
 
 const model = { providerID: "provider", id: "model" }
+
+test("planning has no inert action pill; ready, build and unmanaged retain their actions", () => {
+  assert.equal(workflowAction("planning"), undefined)
+  assert.equal(workflowAction("ready"), "implement")
+  assert.equal(workflowAction("building"), "backToPlan")
+  assert.equal(workflowAction("unmanaged"), "newPlan")
+})
 
 test("global Settings can load and save without a mounted conversation", async () => {
   const calls: unknown[] = []
