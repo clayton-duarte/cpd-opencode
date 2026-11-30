@@ -178,6 +178,7 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
         const profile = validatePreferences({ version: 1, defaults: record.profile, rules: [] }).defaults
         return {
           phase: record.phase, profile, revision: record.revision,
+          ...(typeof record.error === "string" && record.error ? { error: record.error } : {}),
           ...(record.blocked === true ? { blocked: true } : {}),
           ...(record.selection === "selecting" || record.selection === "admitting" ? { selection: record.selection } : {}),
         }

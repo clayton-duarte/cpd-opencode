@@ -24,10 +24,10 @@ const state = {
   type: "object",
   properties: {
     sessionID: { type: "string" }, phase: { enum: ["unmanaged", "planning", "ready", "building"] },
-    busy: { type: "boolean" }, canonicalDirectory: { type: "string" },
+    busy: { type: "boolean" }, recoveryRequired: { type: "boolean" }, canonicalDirectory: { type: "string" },
     implementationModel: { anyOf: [model, { type: "null" }] }, error: { type: "string" },
   },
-  required: ["sessionID", "phase", "busy", "canonicalDirectory", "implementationModel"],
+  required: ["sessionID", "phase", "busy", "recoveryRequired", "canonicalDirectory", "implementationModel"],
   additionalProperties: false,
 } as const
 const settings = {

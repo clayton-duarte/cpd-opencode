@@ -6,6 +6,7 @@ export interface WorkflowState {
   sessionID: string
   phase: Phase
   busy: boolean
+  recoveryRequired: boolean
   implementationModel: ModelRef | null
   canonicalDirectory: string
   error?: string
@@ -65,6 +66,7 @@ export function createWorkflow(host: WorkflowHost) {
       delete record.readyExecution
       if (record.selection) record.blocked = true
       delete record.selection
+      if (record.blocked && !record.error) record.error = "Model selection needs recovery. Use Back to Plan before sending another prompt."
       managed.set(sessionID, record)
       await save(sessionID)
     })())
@@ -103,12 +105,15 @@ export function createWorkflow(host: WorkflowHost) {
       try { implementationModel = (await host.profile(session.canonicalDirectory)).build }
       catch (error) { settingsError = error instanceof Error ? error.message : String(error) }
     }
+    const recoveryRequired = record?.blocked === true
+    const recoveryError = recoveryRequired ? record?.error || "Model selection needs recovery. Use Back to Plan before sending another prompt." : undefined
     return {
       sessionID, phase: record?.phase ?? "unmanaged",
       busy: session.busy || locks.has(sessionID),
+      recoveryRequired,
       implementationModel,
       canonicalDirectory: session.canonicalDirectory,
-      ...(record?.error || settingsError ? { error: record?.error ?? settingsError } : {}),
+      ...(record?.error || recoveryError || settingsError ? { error: record?.error || recoveryError || settingsError } : {}),
     }
   }
   const locked = async (sessionID: string, action: () => Promise<void>) => {
@@ -118,7 +123,7 @@ export function createWorkflow(host: WorkflowHost) {
       await load(sessionID)
       await action()
       const record = managed.get(sessionID)
-      if (record) delete record.error
+      if (record && !record.blocked) delete record.error
     } catch (error) {
       const record = managed.get(sessionID)
       if (!record) throw error
