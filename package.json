@@ -19,7 +19,8 @@
     "test": "node --experimental-strip-types --test test/*.test.ts"
   },
   "dependencies": {
-    "@opencode/plugin": "2.4.0"
+    "@opencode/plugin": "2.4.0",
+    "effect": "4.1.0"
   },
   "devDependencies": {
     "@types/node": "22.19.1",

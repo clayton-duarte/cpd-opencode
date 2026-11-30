@@ -61,14 +61,13 @@ read one settings file on that server. Each remote server has its own settings.
 Workflow recovery uses plugin storage; recovered ready signals are revoked and
 uncertain implementation admissions are never replayed.
 
-To support cross-provider model choices without modifying the parent, managed
-primaries use the `cpd_quick` and `cpd_deep` delegation tools. Each creates a child
-with an explicit model and persisted launch provenance, waits for its result and
-returns findings to the primary. This is a synchronous tool wrapper, not native
-background-report delivery. Running children retain their launch selections;
-new launches resolve current project settings. Direct delegation to these helper
-agent IDs is blocked because it lacks pinned provenance. Helpers currently have
-only `read`, `glob` and `grep`, not shell or web tools.
+To support cross-provider model choices without modifying the parent, a tool
+hook routes native `subagent` launches targeting `cpd-quick` or `cpd-deep` to the
+current project-selected model. OpenCode still owns permission checks,
+session-rule inheritance, background execution and completion reports. Follow-up
+calls retain the child's stored model, including after preferences change.
+Helpers currently have only `read`, `glob` and `grep`, not shell or web tools;
+configured sensitive-read restrictions remain in force.
 
 The current Desktop settings editor and New Plan command require a mounted
 project conversation. Cross-location RPC is rejected; use the target
