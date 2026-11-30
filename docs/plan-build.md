@@ -85,3 +85,8 @@ Record the actual tested Desktop/server version and live results in #4. The
 initial dependency audit reports 24 moderate transitive advisories in the pinned
 SDK dependency tree, with no high/critical advisories; evaluate before rollout
 rather than upgrading unrelated dependencies blindly.
+
+Observed development machine on 2026-11-30: Desktop app metadata reports 2.4.3,
+while the CLI on PATH reports 2.3.0. These version queries are not a plugin smoke
+test, and do not establish the version of the server serving a particular
+conversation. The SDK is pinned to 2.4.0 pending installed compatibility checks.
