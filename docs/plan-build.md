@@ -9,6 +9,13 @@ the approved plan in the same conversation. **Back to Plan** changes agent and
 model without sending a prompt or undoing edits. When Build is busy, that action
 must explicitly say it stops execution.
 
+Model selection uses the native searchable dialog, grouped by provider, with one
+entry per model. Effort has a separate native Select control. **Provider default**
+is the initial effort choice and saves no `variant` override. Explicit saved
+efforts are preserved; choosing a different model resets effort to its provider
+default. An inherited role inherits both model and effort until a model override
+is selected.
+
 Helpers start in child conversations and report to the primary. They are
 read-only, including shell restrictions, and cannot recursively delegate. Their
 model choices never change the parent conversation's model.

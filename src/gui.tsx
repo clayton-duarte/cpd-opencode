@@ -3,7 +3,7 @@ import { For, Index, Show, createEffect, createSignal, onCleanup } from "solid-j
 import type { ModelRef, Preferences, Role } from "./profiles"
 import { PlanBuild, type Settings as ServerSettings, type WorkflowState } from "./rpc"
 import {
-  completePreferences, draftFrom, errorMessage, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, settingsConnection, workflowWarning,
+  completePreferences, draftFrom, effortOptions, errorMessage, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, selectEffort, selectModel, settingsConnection, workflowWarning,
   type Draft, type InventoryModel,
 } from "./gui-state"
 
@@ -101,14 +101,46 @@ export default Plugin.define({
       }
       function ModelSelect(props: { label: string; value?: ModelRef; inherit?: boolean; change(value?: ModelRef): void }) {
         const options = () => modelOptions(inventory(), props.value)
+        const [picking, setPicking] = createSignal(false)
+        const effort = () => effortOptions(inventory(), props.value)
+        const selected = () => options().find((option) => option.value === modelKey(props.value))
+        const pick = async () => {
+          if (saving() || loading() || picking()) return
+          setPicking(true)
+          try {
+            const choices = options().filter((option) => !option.unavailable).map(({ title, description, group, value }) => ({
+              title, description, group, value,
+            }))
+            if (props.inherit) choices.unshift({ title: "Inherit", description: "Use the less-specific model and effort", group: "Override", value: "" })
+            const value = await ctx.dialogs.select({
+              title: `${props.label} — model`,
+              placeholder: "Search models or providers",
+              options: choices,
+              current: modelKey(props.value),
+            })
+            if (value === undefined) return // Dismissal is not an inheritance/reset choice.
+            props.change(selectModel(props.value, options().find((option) => option.value === value)?.ref))
+          } catch (error) {
+            setError(errorMessage(error))
+          } finally {
+            setPicking(false)
+          }
+        }
         return (
-          <select aria-label={props.label} value={modelKey(props.value)} disabled={saving() || loading()}
-            onChange={(event) => props.change(options().find((option) => option.value === event.currentTarget.value)?.ref)}>
-            <option value="">{props.inherit ? "Inherit" : "Choose a model…"}</option>
-            <For each={options()}>{(option) =>
-              <option value={option.value} disabled={option.unavailable}>{option.label}</option>
-            }</For>
-          </select>
+          <div style={{ display: "flex", gap: "12px", "align-items": "center", "flex-wrap": "wrap" }}>
+            <ui.Button disabled={saving() || loading()} busy={picking()} onClick={() => void pick()}>
+              {selected() ? `${selected()!.title} · ${selected()!.group}` : props.inherit ? "Inherit" : "Choose a model…"}
+            </ui.Button>
+            <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+              <span>Effort</span>
+              <ui.Select label={`${props.label} effort`} options={effort()}
+                value={props.value ? props.value.variant ?? "" : undefined}
+                placeholder={props.inherit ? "Inherited" : "Provider default"}
+                disabled={!props.value || saving() || loading() || picking()}
+                invalid={effort().some((option) => option.value === props.value?.variant && option.unavailable)}
+                onChange={(value) => props.change(selectEffort(props.value, value))} />
+            </div>
+          </div>
         )
       }
       const updateDefault = (role: Role, model?: ModelRef) => edit((value) => ({
@@ -138,6 +170,7 @@ export default Plugin.define({
             <Show when={inventory().length === 0}>
               <p>No models available. Connect or enable a provider on this server, then refresh.</p>
             </Show>
+            <p>Effort is optional. Provider default leaves the model's configured defaults unchanged.</p>
             <ui.SettingsSection title="Default models">
               <For each={roles}>{(role) =>
                 <ui.SettingsRow id={`default-${role}`} title={roleNames[role]}>

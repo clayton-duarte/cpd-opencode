@@ -62,7 +62,7 @@ export function completePreferences(draft: Draft): Preferences | undefined {
 }
 
 export function modelKey(model: ModelRef | undefined): string {
-  return model ? JSON.stringify([model.providerID, model.id, model.variant ?? null]) : ""
+  return model ? JSON.stringify([model.providerID, model.id]) : ""
 }
 
 export function modelLabel(model: ModelRef): string {
@@ -70,21 +70,44 @@ export function modelLabel(model: ModelRef): string {
 }
 
 export function modelOptions(models: readonly InventoryModel[], current?: ModelRef) {
-  const options = models.flatMap((model) =>
-    [undefined, ...(model.variants ?? [])].map((variant) => {
-      const ref: ModelRef = { providerID: model.providerID, id: model.id, ...(variant ? { variant } : {}) }
-      return {
-        ref, value: modelKey(ref),
-        label: `${model.name} — ${modelLabel(ref)}`,
-        unavailable: false,
-      }
-    }),
-  )
+  const options = models.map((model) => {
+    const ref: ModelRef = { providerID: model.providerID, id: model.id }
+    return {
+      ref, value: modelKey(ref), label: `${model.name} — ${modelLabel(ref)}`,
+      title: model.name, description: modelLabel(ref), group: model.providerID, unavailable: false,
+    }
+  })
   if (current && !options.some((option) => option.value === modelKey(current))) {
+    const ref = { providerID: current.providerID, id: current.id }
     options.unshift({
-      ref: current, value: modelKey(current),
-      label: `Unavailable: ${modelLabel(current)}`, unavailable: true,
+      ref, value: modelKey(ref),
+      label: `Unavailable: ${modelLabel(ref)}`, title: `Unavailable: ${modelLabel(ref)}`,
+      description: modelLabel(ref), group: ref.providerID, unavailable: true,
     })
   }
   return options
+}
+
+export function effortOptions(models: readonly InventoryModel[], current?: ModelRef) {
+  const options: Array<{ value: string; label: string; unavailable: boolean }> = [
+    { value: "", label: "Provider default", unavailable: false },
+  ]
+  const model = models.find((item) => item.providerID === current?.providerID && item.id === current?.id)
+  for (const variant of model?.variants ?? []) options.push({ value: variant, label: variant, unavailable: false })
+  if (current?.variant && !options.some((option) => option.value === current.variant)) {
+    options.push({ value: current.variant, label: `Unavailable: ${current.variant}`, unavailable: true })
+  }
+  return options
+}
+
+export function selectModel(current: ModelRef | undefined, selected: ModelRef | undefined): ModelRef | undefined {
+  if (!selected) return
+  // Effort is a separate explicit choice. A different model starts at its provider defaults.
+  if (modelKey(current) === modelKey(selected)) return { ...current! }
+  return { providerID: selected.providerID, id: selected.id }
+}
+
+export function selectEffort(current: ModelRef | undefined, variant: string): ModelRef | undefined {
+  if (!current) return
+  return { providerID: current.providerID, id: current.id, ...(variant ? { variant } : {}) }
 }

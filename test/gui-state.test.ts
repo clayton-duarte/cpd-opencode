@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { completePreferences, draftFrom, errorMessage, modelKey, modelOptions, recoveryAction, settingsConnection, workflowWarning } from "../src/gui-state.ts"
+import { completePreferences, draftFrom, effortOptions, errorMessage, modelKey, modelOptions, recoveryAction, selectEffort, selectModel, settingsConnection, workflowWarning } from "../src/gui-state.ts"
 
 const model = { providerID: "provider", id: "model" }
 
@@ -115,20 +115,51 @@ test("draft edits do not mutate server preferences; inherited roles remain absen
   assert.deepEqual(completePreferences(draft)?.rules[0].models, {})
 })
 
-test("inventory includes base model and exact variants with unambiguous keys", () => {
+test("model inventory contains one entry per model, separate from effort", () => {
   const options = modelOptions([{ ...model, name: "Model", variants: ["fast", "deep"] }])
-  assert.equal(options.length, 3)
-  assert.deepEqual(options.map(({ ref }) => ref.variant), [undefined, "fast", "deep"])
-  assert.equal(new Set(options.map(({ value }) => value)).size, 3)
+  assert.equal(options.length, 1)
+  assert.deepEqual(options[0].ref, model)
+  assert.equal(modelKey(model), modelKey({ ...model, variant: "deep" }))
   assert.notEqual(modelKey({ providerID: "a/b", id: "c" }), modelKey({ providerID: "a", id: "b/c" }))
 })
 
-test("unavailable models and variants stay visible rather than silently falling back", () => {
+test("unavailable models stay visible without mixing effort into the model picker", () => {
   const current = { ...model, variant: "removed" }
-  const options = modelOptions([{ ...model, name: "Model" }], current)
+  const options = modelOptions([], current)
   assert.equal(options[0].value, modelKey(current))
   assert.equal(options[0].unavailable, true)
   assert.match(options[0].label, /Unavailable/)
   assert.equal(modelOptions([], current).length, 1)
+  assert.equal(modelOptions([{ ...model, name: "Model" }], current)[0].unavailable, false)
   assert.deepEqual(modelOptions([]), [])
+})
+
+test("effort starts with provider default and only lists this model's variants", () => {
+  const inventory = [{ ...model, name: "Model", variants: ["low", "high"] },
+    { providerID: "other", id: "model", name: "Other", variants: ["max"] }]
+  assert.deepEqual(effortOptions(inventory, model).map((option) => option.value), ["", "low", "high"])
+  assert.equal(effortOptions(inventory, model)[0].label, "Provider default")
+  assert.deepEqual(effortOptions([], model), [{ value: "", label: "Provider default", unavailable: false }])
+})
+
+test("explicit saved effort is preserved and unavailable effort is never silently removed", () => {
+  const selected = { ...model, variant: "removed" }
+  assert.deepEqual(selectModel(selected, model), selected)
+  assert.deepEqual(effortOptions([{ ...model, name: "Model", variants: ["low"] }], selected).at(-1),
+    { value: "removed", label: "Unavailable: removed", unavailable: true })
+})
+
+test("choosing a model or provider default saves no effort override", () => {
+  const selected = { ...model, variant: "high" }
+  const other = { providerID: "other", id: "model", variant: "max" }
+  assert.deepEqual(selectModel(selected, other), { providerID: "other", id: "model" })
+  assert.deepEqual(selectModel(undefined, model), model)
+  assert.deepEqual(selectEffort(selected, ""), model)
+  assert.equal(Object.hasOwn(selectEffort(selected, "")!, "variant"), false)
+  assert.deepEqual(selectEffort(model, "low"), { ...model, variant: "low" })
+  assert.equal(selectModel(selected, undefined), undefined)
+  assert.equal(selectEffort(undefined, "high"), undefined)
+  const draft = draftFrom(null)
+  draft.defaults = { plan: model, build: model, quick: model, deep: model }
+  assert.ok(!JSON.stringify(completePreferences(draft)).includes("variant"))
 })
