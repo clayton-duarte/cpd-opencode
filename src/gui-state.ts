@@ -1,5 +1,6 @@
 import type { ModelRef, Preferences, Profile, Role } from "./profiles"
 import type { Phase } from "./workflow"
+import type { Settings } from "./rpc"
 
 export const roles: Role[] = ["plan", "build", "quick", "deep"]
 export const roleNames: Record<Role, string> = {
@@ -15,17 +16,128 @@ export function workflowAction(phase: Phase) {
   // Planning is already visible in the composer agent selector; no inert action pill.
 }
 
-export function settingsConnection<Client, Location>(
-  session: { server: { name: string; readonly client: Client }; location?: Location } | undefined,
-  desktopClient: () => Client,
-) {
-  // Settings is a global route: a mounted conversation may no longer exist.
-  const server = session?.server
-  const location = session?.location
+export type SettingsServer<Client> = {
+  readonly id: string; readonly name: string; readonly builtin: boolean
+  readonly connected: boolean; readonly client: Client
+}
+export type SettingsServers<Client> = {
+  list(): readonly string[]
+  get(id: string): SettingsServer<Client> | undefined
+}
+
+export function initialSettingsServer<Client>(servers: SettingsServers<Client>, session?: { server: { id: string } }) {
+  return session?.server.id ?? servers.list().find((id) => servers.get(id)?.builtin)
+}
+
+export function settingsConnection<Client>(servers: SettingsServers<Client>, id: string | undefined) {
+  // Pin an explicit host key, never a client instance or another machine as fallback.
+  const server = () => id === undefined ? undefined : servers.get(id)
   return {
-    client: () => server ? server.client : desktopClient(),
-    options: location ? { location } : undefined,
-    name: server?.name ?? "Desktop server",
+    id,
+    client: () => {
+      const current = server()
+      if (!current) throw new Error("The selected server is no longer configured. Choose a server in Plan & Build settings.")
+      if (!current.connected) throw new Error(`${current.name} is offline. Reconnect it in Settings > Servers, then refresh Plan & Build settings.`)
+      return current.client
+    },
+    // Omit location to use this server's default location. Preferences are machine-global.
+    options: undefined,
+    get name() { return server()?.name ?? id ?? "No server selected" },
+    get connected() { return server()?.connected ?? false },
+  }
+}
+
+export function settingsError(name: string, error: unknown) {
+  return `${name}: ${errorMessage(error)} Ensure the Plan & Build server plugin is installed and enabled in this server's global OpenCode configuration, then refresh. No other server was used.`
+}
+
+export type SettingsEditorState = {
+  serverID?: string; draft?: Draft; inventory: readonly InventoryModel[]; baseline: string
+  error: string; loading: boolean; saving: boolean; switching: boolean; saved: boolean
+}
+
+// The async editor owns both the draft's machine and request lifetime. UI navigation
+// cannot retarget a pending save or apply a previous machine's late inventory.
+export function createSettingsEditor<Client>(
+  servers: SettingsServers<Client>,
+  initialServerID: string | undefined,
+  rpc: { read(client: Client): Promise<Settings>; write(client: Client, preferences: Preferences): Promise<Settings> },
+  changed: (state: SettingsEditorState) => void,
+) {
+  let state: SettingsEditorState = {
+    serverID: initialServerID, inventory: [], baseline: "", error: "",
+    loading: false, saving: false, switching: false, saved: false,
+  }
+  let revision = 0
+  let disposed = false
+  const update = (patch: Partial<SettingsEditorState>) => {
+    if (disposed) return
+    state = { ...state, ...patch }
+    changed(state)
+  }
+  const connection = () => settingsConnection(servers, state.serverID)
+  const dirty = () => !!state.draft && JSON.stringify(state.draft) !== state.baseline
+  const persisted = (result: Settings, saved: boolean) => {
+    const draft = draftFrom(result.preferences)
+    update({ draft, inventory: result.models, baseline: JSON.stringify(draft), saved })
+  }
+  const load = async () => {
+    if (disposed || state.loading || state.saving) return
+    const target = connection()
+    const request = ++revision
+    update({ loading: true, error: "" })
+    try {
+      const result = await rpc.read(target.client())
+      if (request === revision) persisted(result, false)
+    } catch (error) {
+      if (request === revision) update({ error: settingsError(target.name, error) })
+    } finally {
+      if (request === revision) update({ loading: false })
+    }
+  }
+  return {
+    get state() { return state },
+    dirty,
+    load,
+    edit(edit: (draft: Draft) => Draft) {
+      if (state.draft && !state.loading && !state.saving && !state.switching) {
+        update({ draft: edit(state.draft), saved: false, error: "" })
+      }
+    },
+    async select(id: string, confirm: (serverName: string) => Promise<boolean>) {
+      if (disposed || id === state.serverID || state.saving || state.switching) return
+      update({ switching: true })
+      try {
+        if (dirty() && !await confirm(connection().name)) return
+        if (disposed) return
+        revision++
+        update({
+          serverID: id, draft: undefined, inventory: [], baseline: "", saved: false, loading: false,
+        })
+        await load()
+      } catch (error) {
+        update({ error: errorMessage(error) })
+      } finally {
+        update({ switching: false })
+      }
+    },
+    async save() {
+      if (disposed || !state.draft || state.saving || state.loading || state.switching) return
+      const preferences = completePreferences(state.draft)
+      if (!preferences) { update({ error: "Choose all four default models before saving." }); return }
+      const target = connection()
+      const request = ++revision
+      update({ saving: true, error: "" })
+      try {
+        const result = await rpc.write(target.client(), preferences)
+        if (request === revision) persisted(result, true)
+      } catch (error) {
+        if (request === revision) update({ error: settingsError(target.name, error) })
+      } finally {
+        if (request === revision) update({ saving: false })
+      }
+    },
+    dispose() { disposed = true; revision++ },
   }
 }
 

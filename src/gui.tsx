@@ -3,8 +3,8 @@ import { For, Show, createEffect, createSignal, onCleanup } from "solid-js"
 import type { ModelRef, Role } from "./profiles"
 import { PlanBuild, type Settings as ServerSettings, type WorkflowState } from "./rpc"
 import {
-  completePreferences, draftFrom, effortOptions, errorMessage, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, selectEffort, selectModel, settingsConnection, workflowAction, workflowWarning,
-  type Draft, type InventoryModel,
+  createSettingsEditor, effortOptions, errorMessage, initialSettingsServer, modelKey, modelLabel, modelOptions, recoveryAction, roleNames, roles, selectEffort, selectModel, settingsConnection, workflowAction, workflowWarning,
+  type Draft, type SettingsEditorState,
 } from "./gui-state"
 
 export default Plugin.define({
@@ -38,66 +38,63 @@ export default Plugin.define({
     }))
 
     function Settings() {
-      // Pin the server, not a routed conversation or a client that can go stale.
-      const connection = settingsConnection(ctx.sessions.current(), () => ctx.client)
-      const [draft, setDraft] = createSignal<Draft>()
-      const [inventory, setInventory] = createSignal<readonly InventoryModel[]>([])
-      const [baseline, setBaseline] = createSignal("")
-      const [error, setError] = createSignal("")
-      const [saving, setSaving] = createSignal(false)
-      const [loading, setLoading] = createSignal(false)
-      const [saved, setSaved] = createSignal(false)
-      let revision = 0
-      onCleanup(() => { revision++ })
-      const dirty = () => !!draft() && JSON.stringify(draft()) !== baseline()
+      // Selection is initialized once; later navigation must not redirect a draft.
+      const [state, setState] = createSignal<SettingsEditorState>()
+      const editor = createSettingsEditor(ctx.servers, initialSettingsServer(ctx.servers, ctx.sessions.current()), {
+        // No conversation location: use the selected server's default RPC location.
+        read: async (client) => await client.rpc(PlanBuild).getSettings({}) as ServerSettings,
+        write: async (client, preferences) => await client.rpc(PlanBuild).saveSettings({ preferences }) as ServerSettings,
+      }, setState)
+      setState(editor.state)
+      onCleanup(editor.dispose)
+      const serverID = () => state()!.serverID
+      const tabPrefix = `plan-build-${crypto.randomUUID()}`
+      const tabID = (id: string | undefined) => `${tabPrefix}-${encodeURIComponent(id ?? "")}`
+      const connection = () => settingsConnection(ctx.servers, serverID())
+      const serverIDs = () => {
+        const ids = [...ctx.servers.list()]
+        const selected = serverID()
+        if (selected && !ids.includes(selected)) ids.push(selected)
+        return ids
+      }
+      const serverLabel = (id: string) => {
+        const server = ctx.servers.get(id)
+        return server
+          ? `${server.name}${server.builtin ? " (This Mac)" : ""}${server.connected ? "" : " — offline"}`
+          : `${id} — no longer configured`
+      }
+      const draft = () => state()!.draft
+      const inventory = () => state()!.inventory
+      const [pickerError, setError] = createSignal("")
+      const error = () => pickerError() || state()!.error
+      const saving = () => state()!.saving
+      const loading = () => state()!.loading
+      const saved = () => state()!.saved
+      const switching = () => state()!.switching
+      const [pickingModel, setPickingModel] = createSignal(false)
+      const dirty = () => !!draft() && JSON.stringify(draft()) !== state()!.baseline
       const missingDefaults = () => roles.filter((role) => !draft()?.defaults[role])
       const edit = (update: (value: Draft) => Draft) => {
-        setDraft((value) => value ? update(value) : value)
-        setSaved(false)
+        editor.edit(update)
         setError("")
       }
       const load = async () => {
-        if (loading() || saving()) return
-        const request = ++revision
-        setLoading(true)
         setError("")
-        try {
-          const result = await connection.client().rpc(PlanBuild).getSettings({}, connection.options) as ServerSettings
-          if (request !== revision) return
-          const value = draftFrom(result.preferences)
-          setInventory(result.models)
-          setDraft(value)
-          setBaseline(JSON.stringify(value))
-          setSaved(false)
-        } catch (error) {
-          if (request === revision) setError(errorMessage(error))
-        } finally {
-          if (request === revision) setLoading(false)
-        }
+        await editor.load()
       }
       void load()
-      const save = async () => {
-        const value = draft()
-        if (!value || saving() || loading()) return
-        const preferences = completePreferences(value)
-        if (!preferences) { setError("Choose all four default models before saving."); return }
-        setSaving(true)
+      const switchServer = async (id: string) => {
+        if (pickingModel()) return
         setError("")
-        const request = ++revision
-        try {
-          // Validation and persistence belong to the server, not browser-only preferences.
-          const result = await connection.client().rpc(PlanBuild).saveSettings({ preferences }, connection.options) as ServerSettings
-          if (request !== revision) return
-          const persisted = draftFrom(result.preferences)
-          setDraft(persisted)
-          setInventory(result.models)
-          setBaseline(JSON.stringify(persisted))
-          setSaved(true)
-        } catch (error) {
-          if (request === revision) setError(errorMessage(error))
-        } finally {
-          if (request === revision) setSaving(false)
-        }
+        await editor.select(id, async (name) => await ctx.dialogs.confirm({
+            title: "Discard unsaved changes?",
+            description: `Unsaved model choices for ${name} will be discarded. They will not be copied to the selected server.`,
+            confirm: "Discard and switch server", cancel: "Keep editing", danger: true,
+        }))
+      }
+      const save = async () => {
+        setError("")
+        await editor.save()
       }
       function ModelSelect(props: { label: string; value?: ModelRef; change(value?: ModelRef): void }) {
         const options = () => modelOptions(inventory(), props.value)
@@ -105,8 +102,9 @@ export default Plugin.define({
         const effort = () => effortOptions(inventory(), props.value)
         const selected = () => options().find((option) => option.value === modelKey(props.value))
         const pick = async () => {
-          if (saving() || loading() || picking()) return
+          if (saving() || loading() || switching() || pickingModel()) return
           setPicking(true)
+          setPickingModel(true)
           try {
             const choices = options().filter((option) => !option.unavailable).map(({ title, description, group, value }) => ({
               title, description, group, value,
@@ -123,11 +121,12 @@ export default Plugin.define({
             setError(errorMessage(error))
           } finally {
             setPicking(false)
+            setPickingModel(false)
           }
         }
         return (
           <div style={{ display: "flex", gap: "12px", "align-items": "center", "flex-wrap": "wrap" }}>
-            <ui.Button disabled={saving() || loading()} busy={picking()} onClick={() => void pick()}>
+            <ui.Button disabled={saving() || loading() || switching()} busy={picking()} onClick={() => void pick()}>
               {selected() ? `${selected()!.title} · ${selected()!.group}` : "Choose a model…"}
             </ui.Button>
             <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
@@ -135,7 +134,7 @@ export default Plugin.define({
               <ui.Select label={`${props.label} effort`} options={effort()}
                 value={props.value ? props.value.variant ?? "" : undefined}
                 placeholder="Provider default"
-                disabled={!props.value || saving() || loading() || picking()}
+                disabled={!props.value || saving() || loading() || pickingModel() || switching()}
                 invalid={effort().some((option) => option.value === props.value?.variant && option.unavailable)}
                 onChange={(value) => props.change(selectEffort(props.value, value))} />
             </div>
@@ -147,46 +146,85 @@ export default Plugin.define({
       }))
       return (
         <ui.SettingsLayout title="Plan & Build"
-          description="Choose role models for this machine. Credentials stay with OpenCode providers."
-          actions={<ui.Button disabled={!dirty() || missingDefaults().length > 0 || saving() || loading()} onClick={() => void save()}>
+          description="Choose role models for the selected server's machine. Credentials stay with its OpenCode providers."
+          actions={<ui.Button disabled={!dirty() || missingDefaults().length > 0 || saving() || loading() || switching() || pickingModel() || !connection().connected} onClick={() => void save()}>
             {saving() ? "Saving…" : "Save"}
           </ui.Button>}>
-          <p role="status">{loading() ? "Loading…" : dirty() ? "Unsaved changes" : saved() ? "Saved" : ""}</p>
-          <Show when={error()}><p role="alert">{error()}</p></Show>
-          <ui.Button disabled={saving() || loading() || dirty()} onClick={() => void load()}>
-            Refresh settings and model inventory
-          </ui.Button>
-          <Show when={dirty()}>
-            <ui.Button disabled={saving() || loading()} onClick={() => void load()}>Discard unsaved changes</ui.Button>
-          </Show>
-          <Show when={draft()}>
-            <p>Server: {connection.name}. Unavailable selections are kept; no model is silently substituted.</p>
-            <p>These choices apply to every project on this server. They are stored locally, not synced to your other machines.</p>
-            <Show when={(draft()?.rules.length ?? 0) > 0}>
-              <p role="status">Earlier project overrides are retained in storage for compatibility but are not applied. This machine's models are used for every project.</p>
+          <ui.SettingsSection title="Servers">
+            <ui.SettingsRow id="server" title="Server to configure"
+              description="Only the selected server's preferences and model inventory are read or saved. Configure connections in Settings > Servers.">
+              <div role="tablist" aria-label="Server to configure"
+                style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}
+                onKeyDown={(event) => {
+                  const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]:not(:disabled)'))
+                  const index = tabs.indexOf(document.activeElement as HTMLButtonElement)
+                  const key = event.key
+                  if (!tabs.length || !["ArrowLeft", "ArrowRight", "Home", "End"].includes(key)) return
+                  event.preventDefault()
+                  const next = key === "Home" ? 0 : key === "End" ? tabs.length - 1
+                    : (index + (key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length
+                  tabs[next]?.focus() // Manual activation: Enter/Space asks before discarding a draft.
+                }}>
+                <For each={serverIDs()}>{(id) =>
+                  <button type="button" role="tab" id={tabID(id)}
+                    aria-selected={serverID() === id} aria-controls={`${tabPrefix}-panel`}
+                    tabIndex={serverID() === id || (!serverID() && serverIDs()[0] === id) ? 0 : -1}
+                    disabled={saving() || switching() || pickingModel()}
+                    style={{
+                      padding: "8px 12px", "border-radius": "6px",
+                      cursor: saving() || switching() || pickingModel() ? "default" : "pointer",
+                      opacity: saving() || switching() || pickingModel() ? "0.5" : "1",
+                      border: serverID() === id ? "1px solid currentColor" : "1px solid transparent",
+                      background: "transparent", color: "inherit",
+                      "font-weight": serverID() === id ? "600" : "400",
+                    }}
+                    onClick={() => void switchServer(id)}>{serverLabel(id)}</button>
+                }</For>
+              </div>
+            </ui.SettingsRow>
+          </ui.SettingsSection>
+          <div role="tabpanel" id={`${tabPrefix}-panel`} aria-labelledby={serverID() ? tabID(serverID()) : undefined}>
+            <Show when={!connection().connected}>
+              <p role="alert">{connection().name} is offline or no longer configured. Reconnect it in Settings &gt; Servers, then refresh. Unsaved choices stay with this server.</p>
             </Show>
-            <Show when={missingDefaults().length > 0}>
-              <p role="status">Choose all four defaults to enable Save. Missing: {missingDefaults().map((role) => roleNames[role]).join(", ")}.</p>
+            <p role="status">{loading() ? "Loading…" : dirty() ? "Unsaved changes" : saved() ? "Saved" : ""}</p>
+            <Show when={error()}><p role="alert">{error()}</p></Show>
+            <ui.Button disabled={saving() || loading() || dirty() || switching() || pickingModel()} onClick={() => void load()}>
+              Refresh settings and model inventory
+            </ui.Button>
+            <Show when={dirty()}>
+              <ui.Button disabled={saving() || loading() || switching() || pickingModel()} onClick={() => void load()}>Discard unsaved changes</ui.Button>
             </Show>
-            <Show when={inventory().length === 0}>
-              <p>No models available. Connect or enable a provider on this server, then refresh.</p>
+            <Show when={draft()}>
+              <p>Server: {connection().name}. Unavailable selections are kept; no model is silently substituted.</p>
+              <p>These choices apply to every project on this server. They are stored locally, not synced to your other machines.</p>
+              <Show when={(draft()?.rules.length ?? 0) > 0}>
+                <p role="status">Earlier project overrides are retained in storage for compatibility but are not applied. This machine's models are used for every project.</p>
+              </Show>
+              <Show when={missingDefaults().length > 0}>
+                <p role="status">Choose all four defaults to enable Save. Missing: {missingDefaults().map((role) => roleNames[role]).join(", ")}.</p>
+              </Show>
+              <Show when={inventory().length === 0}>
+                <p>No models available. Connect or enable a provider on this server, then refresh.</p>
+              </Show>
+              <p>Effort is optional. Provider default leaves the model's configured defaults unchanged.</p>
+              <ui.SettingsSection title="Models for this machine">
+                <For each={roles}>{(role) =>
+                  <ui.SettingsRow id={`default-${role}`} title={roleNames[role]}>
+                    <ModelSelect label={`${roleNames[role]} default model`} value={draft()?.defaults[role]}
+                      change={(model) => updateDefault(role, model)} />
+                  </ui.SettingsRow>
+                }</For>
+              </ui.SettingsSection>
             </Show>
-            <p>Effort is optional. Provider default leaves the model's configured defaults unchanged.</p>
-            <ui.SettingsSection title="Models for this machine">
-              <For each={roles}>{(role) =>
-                <ui.SettingsRow id={`default-${role}`} title={roleNames[role]}>
-                  <ModelSelect label={`${roleNames[role]} default model`} value={draft()?.defaults[role]}
-                    change={(model) => updateDefault(role, model)} />
-                </ui.SettingsRow>
-              }</For>
-            </ui.SettingsSection>
-          </Show>
+          </div>
         </ui.SettingsLayout>
       )
     }
     ctx.add(SettingsPage, {
       id: "plan-build", title: "Plan & Build", icon: "settings-gear",
       entries: [
+        { id: "server", title: "Server to configure", keywords: "remote home desktop machine" },
         ...roles.map((role) => ({ id: `default-${role}`, title: `${roleNames[role]} model`, keywords: "plan build defaults" })),
       ],
       render: () => <Settings />,
