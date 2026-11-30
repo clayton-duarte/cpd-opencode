@@ -60,7 +60,7 @@ export default Plugin.define({
       const serverLabel = (id: string) => {
         const server = ctx.servers.get(id)
         return server
-          ? `${server.name}${server.builtin ? " (This Mac)" : ""}${server.connected ? "" : " — offline"}`
+          ? `${server.builtin ? "This Mac" : server.name}${server.connected ? "" : " — offline"}`
           : `${id} — no longer configured`
       }
       const draft = () => state()!.draft
@@ -125,11 +125,13 @@ export default Plugin.define({
           }
         }
         return (
-          <div style={{ display: "flex", gap: "12px", "align-items": "center", "flex-wrap": "wrap" }}>
-            <ui.Button disabled={saving() || loading() || switching()} busy={picking()} onClick={() => void pick()}>
-              {selected() ? `${selected()!.title} · ${selected()!.group}` : "Choose a model…"}
-            </ui.Button>
-            <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+          <div style={{ display: "flex", gap: "16px", "align-items": "center", "flex-wrap": "wrap", "justify-content": "flex-end" }}>
+            <div style={{ width: "240px", "max-width": "100%", display: "flex", "justify-content": "flex-end" }}>
+              <ui.Button disabled={saving() || loading() || switching()} busy={picking()} onClick={() => void pick()}>
+                {selected()?.title ?? "Choose a model…"}
+              </ui.Button>
+            </div>
+            <div style={{ display: "flex", gap: "8px", "align-items": "center", width: "172px" }}>
               <span>Effort</span>
               <ui.Select label={`${props.label} effort`} options={effort()}
                 value={props.value ? props.value.variant ?? "" : undefined}
@@ -146,15 +148,12 @@ export default Plugin.define({
       }))
       return (
         <ui.SettingsLayout title="Plan & Build"
-          description="Choose role models for the selected server's machine. Credentials stay with its OpenCode providers."
+          description="Choose models for each server. Settings and credentials stay on that server."
           actions={<ui.Button disabled={!dirty() || missingDefaults().length > 0 || saving() || loading() || switching() || pickingModel() || !connection().connected} onClick={() => void save()}>
             {saving() ? "Saving…" : "Save"}
           </ui.Button>}>
-          <ui.SettingsSection title="Servers">
-            <ui.SettingsRow id="server" title="Server to configure"
-              description="Only the selected server's preferences and model inventory are read or saved. Configure connections in Settings > Servers.">
-              <div role="tablist" aria-label="Server to configure"
-                style={{ display: "flex", gap: "4px", "flex-wrap": "wrap" }}
+              <div id="server" role="tablist" aria-label="Server to configure"
+                style={{ display: "flex", gap: "4px", "flex-wrap": "wrap", "padding-bottom": "12px", "margin-bottom": "20px", "border-bottom": "1px solid var(--border-weak-base, #ffffff18)" }}
                 onKeyDown={(event) => {
                   const tabs = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]:not(:disabled)'))
                   const index = tabs.indexOf(document.activeElement as HTMLButtonElement)
@@ -171,33 +170,39 @@ export default Plugin.define({
                     tabIndex={serverID() === id || (!serverID() && serverIDs()[0] === id) ? 0 : -1}
                     disabled={saving() || switching() || pickingModel()}
                     style={{
-                      padding: "8px 12px", "border-radius": "6px",
+                      padding: "8px 16px", "border-radius": "6px",
                       cursor: saving() || switching() || pickingModel() ? "default" : "pointer",
                       opacity: saving() || switching() || pickingModel() ? "0.5" : "1",
-                      border: serverID() === id ? "1px solid currentColor" : "1px solid transparent",
-                      background: "transparent", color: "inherit",
+                      border: "1px solid transparent",
+                      background: serverID() === id ? "var(--surface-raised-base, #ffffff12)" : "transparent", color: "inherit",
                       "font-weight": serverID() === id ? "600" : "400",
                     }}
                     onClick={() => void switchServer(id)}>{serverLabel(id)}</button>
                 }</For>
               </div>
-            </ui.SettingsRow>
-          </ui.SettingsSection>
           <div role="tabpanel" id={`${tabPrefix}-panel`} aria-labelledby={serverID() ? tabID(serverID()) : undefined}>
+            <div style={{ display: "flex", "justify-content": "space-between", "align-items": "center", gap: "16px", "flex-wrap": "wrap", "margin-bottom": "16px" }}>
+              <div>
+                <h3 style={{ margin: "0 0 4px", "font-size": "14px", "font-weight": "600" }}>Role models</h3>
+                <p style={{ margin: "0", "font-size": "12px", opacity: "0.65" }}>{connection().name} · Applies to every project on this server</p>
+              </div>
+              <div style={{ display: "flex", gap: "8px", "align-items": "center" }}>
+                <Show when={dirty()}>
+                  <ui.Button disabled={saving() || loading() || switching() || pickingModel()} onClick={() => void load()}>Discard changes</ui.Button>
+                </Show>
+                <ui.Button disabled={saving() || loading() || dirty() || switching() || pickingModel()} onClick={() => void load()}>
+                  {loading() ? "Refreshing…" : "Refresh"}
+                </ui.Button>
+              </div>
+            </div>
             <Show when={!connection().connected}>
               <p role="alert">{connection().name} is offline or no longer configured. Reconnect it in Settings &gt; Servers, then refresh. Unsaved choices stay with this server.</p>
             </Show>
-            <p role="status">{loading() ? "Loading…" : dirty() ? "Unsaved changes" : saved() ? "Saved" : ""}</p>
-            <Show when={error()}><p role="alert">{error()}</p></Show>
-            <ui.Button disabled={saving() || loading() || dirty() || switching() || pickingModel()} onClick={() => void load()}>
-              Refresh settings and model inventory
-            </ui.Button>
-            <Show when={dirty()}>
-              <ui.Button disabled={saving() || loading() || switching() || pickingModel()} onClick={() => void load()}>Discard unsaved changes</ui.Button>
+            <Show when={loading() || dirty() || saved()}>
+              <p role="status" style={{ "margin-bottom": "12px", "font-size": "12px", opacity: "0.75" }}>{loading() ? "Loading…" : dirty() ? "Unsaved changes" : "Saved"}</p>
             </Show>
+            <Show when={error()}><p role="alert">{error()}</p></Show>
             <Show when={draft()}>
-              <p>Server: {connection().name}. Unavailable selections are kept; no model is silently substituted.</p>
-              <p>These choices apply to every project on this server. They are stored locally, not synced to your other machines.</p>
               <Show when={(draft()?.rules.length ?? 0) > 0}>
                 <p role="status">Earlier project overrides are retained in storage for compatibility but are not applied. This machine's models are used for every project.</p>
               </Show>
@@ -207,8 +212,7 @@ export default Plugin.define({
               <Show when={inventory().length === 0}>
                 <p>No models available. Connect or enable a provider on this server, then refresh.</p>
               </Show>
-              <p>Effort is optional. Provider default leaves the model's configured defaults unchanged.</p>
-              <ui.SettingsSection title="Models for this machine">
+              <ui.SettingsSection>
                 <For each={roles}>{(role) =>
                   <ui.SettingsRow id={`default-${role}`} title={roleNames[role]}>
                     <ModelSelect label={`${roleNames[role]} default model`} value={draft()?.defaults[role]}
@@ -216,6 +220,9 @@ export default Plugin.define({
                   </ui.SettingsRow>
                 }</For>
               </ui.SettingsSection>
+              <p style={{ "margin-top": "12px", "font-size": "12px", "line-height": "1.6", opacity: "0.65" }}>
+                Provider default uses the model's configured effort. Unavailable models are never substituted.
+              </p>
             </Show>
           </div>
         </ui.SettingsLayout>
