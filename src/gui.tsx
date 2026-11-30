@@ -249,6 +249,8 @@ export default Plugin.define({
         const connected = server.connected
         setState(undefined)
         if (!location || !connected) return
+        // Preferences are server-global: a save in another location must refresh this preview too.
+        onCleanup(server.client.rpc(PlanBuild).events.on("settingsChanged", () => void refresh()))
         const changed = (event: { data: { sessionID: string } }) => {
           if (event.data.sessionID === id) void refresh()
         }
