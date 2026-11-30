@@ -284,3 +284,37 @@ test("a later execution without a new ready signal cannot inherit previous readi
   f.session.outcome = "failed"
   assert.equal((await f.workflow.state("one")).phase, "planning")
 })
+test("failed Start Plan restores the previous selection and blocks manual admission across reload", async () => {
+  const f = fixture()
+  f.session.agent = "previous-agent"
+  f.session.model = { providerID: "previous-provider", id: "previous-model" }
+  const oldModel = structuredClone(f.session.model)
+  const switchModel = f.host.switchModel
+  f.host.switchModel = async (id, model) => {
+    if (model.id === "plan") throw new Error("Plan selection failed")
+    await switchModel(id, model)
+  }
+  const state = await f.workflow.startPlan("one")
+  assert.match(state.error!, /Plan selection failed.*blocked/)
+  assert.equal(f.session.agent, "previous-agent")
+  assert.deepEqual(f.session.model, oldModel)
+  await assert.rejects(f.workflow.admit("one"), /blocked/)
+  const recovered = createWorkflow(f.host)
+  await assert.rejects(recovered.admit("one"), /blocked/)
+  await assert.rejects(recovered.assertRunnable("one"), /blocked/)
+  assert.ok(!f.calls.includes("prompt"))
+  f.host.switchModel = switchModel
+  assert.equal((await recovered.backToPlan("one")).phase, "planning")
+  await recovered.assertRunnable("one")
+  assert.equal(f.session.agent, agents.plan)
+  assert.deepEqual(f.session.model, profile.plan)
+})
+test("failed Start Plan with failed restoration retains a durable guard on the partial selection", async () => {
+  const f = fixture()
+  f.host.switchModel = async () => { throw new Error("All model switches failed") }
+  await f.workflow.startPlan("one")
+  assert.equal(f.session.agent, "plan")
+  const recovered = createWorkflow(f.host)
+  await assert.rejects(recovered.admit("one"), /blocked/)
+  assert.ok(!f.calls.includes("prompt"))
+})

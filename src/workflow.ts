@@ -136,9 +136,35 @@ export function createWorkflow(host: WorkflowHost) {
     }
     const profile = await host.profile(session.canonicalDirectory)
     await host.validate(profile.plan)
-    await host.switchAgent(sessionID, agents.plan)
-    await host.switchModel(sessionID, profile.plan)
-    managed.set(sessionID, { phase: "planning", profile: structuredClone(profile), revision: 0 })
+    const record: WorkflowRecord = {
+      phase: "planning", profile: structuredClone(profile), revision: 0,
+      blocked: true, selection: "selecting",
+    }
+    managed.set(sessionID, record)
+    await save(sessionID)
+    const unchanged = () => {
+      if (record.revision !== 0) throw new Error("Start Plan cancelled by a concurrent prompt.")
+    }
+    try {
+      unchanged()
+      await host.switchAgent(sessionID, agents.plan)
+      unchanged()
+      await host.switchModel(sessionID, profile.plan)
+      unchanged()
+      delete record.blocked
+      delete record.selection
+    } catch (error) {
+      // Even a successful rollback leaves this explicit adoption blocked until recovery.
+      // The durable record must exist before the first non-transactional selection change.
+      if (session.agent && session.model) {
+        try {
+          await host.switchAgent(sessionID, session.agent)
+          await host.switchModel(sessionID, session.model)
+          delete record.selection
+        } catch { /* Keep the persistent block when restoration is uncertain. */ }
+      }
+      throw error
+    }
   })
   return {
     state, startPlan,

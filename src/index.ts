@@ -62,7 +62,7 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
         const primary = role === "plan" || role === "build"
         const base = editor.get(role === "build" ? "build" : "plan")
         editor.update(agents[role], agent => {
-          if (base) {
+          if (primary && base) {
             agent.permissions = structuredClone(base.permissions)
             agent.system = base.system
             if (primary) {
@@ -79,10 +79,11 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
           if (!primary) { delete agent.model; agent.hidden = true }
           if (!primary) {
             agent.system = "Research the delegated question and report findings. Do not edit files, execute shell commands, or delegate to another agent."
-            agent.permissions = [
-              { action: "*", resource: "*", effect: "deny" },
-              ...["read", "glob", "grep"].map(action => ({ action, resource: "*", effect: "allow" as const })),
-            ]
+            // Keep Core defaults and configured read restrictions (including .env asks).
+            // No blanket read grants: they would override earlier configured deny/ask rules.
+            agent.permissions.push(...["edit", "shell", "subagent", "execute"].map(action => ({
+              action, resource: "*", effect: "deny" as const,
+            })))
           }
         })
       }
@@ -209,15 +210,19 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
           if (root.parentID || ![agents.plan, agents.build].includes(context.agent as typeof agents.plan) ||
               (await workflow.state(root.id)).phase === "unmanaged") throw new Error("Only a managed primary can launch helpers.")
           await ctx.permission.assert({
-            sessionID: root.id, agent: context.agent, action: "task", resources: [agents[role]],
+             sessionID: root.id, agent: context.agent, action: "subagent", resources: [agents[role]], save: [agents[role]],
             source: { type: "tool", messageID: context.messageID, id: context.id },
           })
           const profile = await getProfile(ctx.location.project.canonical)
           const model = profile[role]
           await validate(model)
           context.signal.throwIfAborted()
+          // Session rules override agent rules. Read them again after approval/model validation,
+          // and pass an independent launch-time snapshot instead of assuming create(parentID) inherits them.
+          const launchRoot = await localSession(root.id)
           const child = await ctx.session.create({
             parentID: root.id, location: ctx.location, agent: agents[role], model: model as Model.Ref,
+            permissions: structuredClone(launchRoot.permissions ?? []),
             metadata: { cpdPlanBuildHelper: { rootSessionID: root.id, role, model: { ...model } } },
           })
           const stop = () => { void ctx.session.interrupt({ sessionID: child.id, resume: false }).catch(console.error) }
