@@ -4,9 +4,9 @@ import { mkdir, readFile, rename, writeFile, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
 import { randomUUID } from "node:crypto"
-import { validatePreferences, resolveProfile, validateResolvedModels, type ModelRef, type Preferences, type Profile } from "./profiles.ts"
+import { validatePreferences, resolveProfile, type ModelRef, type Preferences } from "./profiles.ts"
 import { PlanBuild, type Settings } from "./rpc.ts"
-import { agents, createWorkflow } from "./workflow.ts"
+import { agents, createWorkflow, type WorkflowRecord } from "./workflow.ts"
 
 // Deliberately not ctx.storage: the SDK only promises plugin scope, not cross-location scope.
 export function createPreferencesStore(file = join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "cpd-plan-build", "preferences.json")) {
@@ -31,11 +31,7 @@ export function createPreferencesStore(file = join(process.env.XDG_CONFIG_HOME |
   }
 }
 
-export default Plugin.define({
-  id: "cpd-plan-build",
-  async setup(ctx) {
-    const store = createPreferencesStore()
-    let profile: Profile | undefined
+export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferencesStore()) {
     const models = async () => (await ctx.model.list({ location: ctx.location, types: ["chat"] })).data.filter(model => model.enabled).map(model => ({
       providerID: model.providerID, id: model.id, name: model.name,
       variants: model.variants.map(variant => variant.id),
@@ -69,63 +65,111 @@ export default Plugin.define({
           if (base) {
             agent.permissions = structuredClone(base.permissions)
             agent.system = base.system
+            if (primary) {
+              agent.request = structuredClone(base.request)
+              agent.steps = base.steps
+              agent.color = base.color
+            }
           }
           agent.mode = primary ? "primary" : "subagent"
-          agent.description = primary ? `Project ${role} workflow` : `Generic read-only ${role} research helper`
-          agent.model = profile?.[role] as Model.Ref | undefined
+          agent.description = primary ? `Project ${role} workflow` : role === "quick"
+            ? "Bounded, targeted read-only lookup of a specific fact, symbol, or small set of files"
+            : "Complex read-only investigation, synthesis across sources, or detailed review"
+          // Child creation supplies an explicit model; never cache a location-wide helper model.
+          if (!primary) { delete agent.model; agent.hidden = true }
           if (!primary) {
             agent.system = "Research the delegated question and report findings. Do not edit files, execute shell commands, or delegate to another agent."
             agent.permissions = [
               { action: "*", resource: "*", effect: "deny" },
               ...["read", "glob", "grep"].map(action => ({ action, resource: "*", effect: "allow" as const })),
             ]
-          } else {
-            agent.system = (agent.system ?? "") + "\nUse cpd-quick or cpd-deep for generic read-only investigation when useful."
-            if (role === "plan") agent.system += "\nWhen the plan is complete and actionable, call cpd_plan_ready. A new user prompt invalidates readiness."
           }
         })
       }
     }))
-    const prepare = async (directory: string) => {
-      const next = await getProfile(directory)
-      validateResolvedModels(next, await models())
-      profile = next
-      await ctx.agent.reload()
-      return next
-    }
     const workflow = createWorkflow({
       async inspect(sessionID) {
         const session = await localSession(sessionID)
         return {
-          id: session.id, parentID: session.parentID, agent: session.agent,
+          id: session.id, parentID: session.parentID, agent: session.agent, model: session.model,
           busy: !!session.time.busy && (!session.time.idle || session.time.busy > session.time.idle),
+          execution: session.time.busy, outcome: session.outcome,
           canonicalDirectory: ctx.location.project.canonical,
         }
       },
-      async empty(sessionID) { return (await ctx.session.context({ sessionID })).length === 0 },
-      profile: prepare, validate,
+      async empty(sessionID) {
+        return (await ctx.session.context({ sessionID })).every(message =>
+          ["agent-switched", "model-switched", "location-switched"].includes(message.type))
+      },
+      profile: getProfile, validate,
       async create(model) {
         const session = await ctx.session.create({ agent: agents.plan, model: model as Model.Ref, location: ctx.location })
         return session.id
       },
       async switchAgent(sessionID, agent) { await ctx.session.switchAgent({ sessionID, agent }) },
       async switchModel(sessionID, model) { await ctx.session.switchModel({ sessionID, model: model as Model.Ref }) },
-      async prompt(sessionID, text) { await ctx.session.prompt({ sessionID, text }) },
+      async prompt(sessionID, text, admissionID) {
+        await ctx.session.prompt({ sessionID, text, metadata: { cpdPlanBuildAdmission: admissionID } })
+      },
       async interrupt(sessionID) {
         await ctx.session.interrupt({ sessionID, resume: false })
         await ctx.session.wait({ sessionID })
       },
+      async load(sessionID) {
+        // Validate location before reading any persisted record for this session.
+        await localSession(sessionID)
+        const value = await ctx.storage.get(`workflow/${sessionID}`)
+        if (value === undefined) return undefined
+        const record = value as unknown as WorkflowRecord
+        if (!record || !["planning", "ready", "building"].includes(record.phase) ||
+            !Number.isSafeInteger(record.revision) || record.revision < 0) throw new Error("Invalid stored workflow state.")
+        const profile = validatePreferences({ version: 1, defaults: record.profile, rules: [] }).defaults
+        return {
+          phase: record.phase, profile, revision: record.revision,
+          ...(record.blocked === true ? { blocked: true } : {}),
+          ...(record.selection === "selecting" || record.selection === "admitting" ? { selection: record.selection } : {}),
+        }
+      },
+      async save(sessionID, record) {
+        await ctx.storage.set(`workflow/${sessionID}`, JSON.parse(JSON.stringify(record)))
+      },
     })
-    registrations.push(await ctx.session.hook("prompt", event => { workflow.invalidate(event.sessionID) }))
+    registrations.push(await ctx.session.hook("prompt", async event => {
+      if ((await ctx.session.get({ sessionID: event.sessionID })).location.directory !== ctx.location.directory) return
+      await workflow.admit(event.sessionID, typeof event.metadata?.cpdPlanBuildAdmission === "string" ? event.metadata.cpdPlanBuildAdmission : undefined)
+    }))
     registrations.push(await ctx.session.hook("context", async event => {
       const helper = event.agent === agents.quick || event.agent === agents.deep
+      const primary = event.agent === agents.plan || event.agent === agents.build
+      let managedPrimary = false
+      if (primary) {
+        await workflow.assertRunnable(event.sessionID)
+        const state = await workflow.state(event.sessionID)
+        if (state.phase !== "unmanaged") {
+          managedPrimary = true
+          event.system.push({
+            type: "text",
+            text: "Use cpd_quick for bounded targeted lookups or cpd_deep for complex investigation, synthesis, and review. Both are generic read-only helpers." +
+              (event.agent === agents.plan ? "\nWhen the plan is actionable, call cpd_plan_ready with the revision in its schema. Readiness is provisional until this execution finishes successfully." : ""),
+          })
+        }
+      }
+      if (!managedPrimary) {
+        delete event.tools.cpd_quick
+        delete event.tools.cpd_deep
+      }
       if (helper) {
-        await localSession(event.sessionID)
-        if (!profile) throw new Error("Helpers require an explicitly started Plan & Build conversation.")
+        const session = await localSession(event.sessionID)
         const role = event.agent === agents.quick ? "quick" : "deep"
-        await validate(profile[role])
-        if (event.model.providerID !== profile[role].providerID || event.model.id !== profile[role].id ||
-            event.model.variant !== profile[role].variant) throw new Error("Helper model differs from the project profile; request blocked.")
+        const provenance = session.metadata?.cpdPlanBuildHelper as { rootSessionID?: string; role?: string; model?: ModelRef } | undefined
+        if (!provenance?.rootSessionID || provenance.role !== role || session.parentID !== provenance.rootSessionID || !provenance.model) {
+          throw new Error("Launch helpers through cpd_quick or cpd_deep; direct delegation has no pinned model.")
+        }
+        const root = await localSession(provenance.rootSessionID)
+        if (root.parentID || (await workflow.state(root.id)).phase === "unmanaged") throw new Error("Helper parent is not a managed primary conversation.")
+        await validate(provenance.model)
+        if (event.model.providerID !== provenance.model.providerID || event.model.id !== provenance.model.id ||
+            event.model.variant !== provenance.model.variant) throw new Error("Helper model differs from its launch selection; request blocked.")
         // Tool snapshot restriction also blocks shell, Code Mode and recursive delegation.
         for (const tool of Object.keys(event.tools)) if (!["read", "glob", "grep"].includes(tool)) delete event.tools[tool]
       }
@@ -149,7 +193,57 @@ export default Plugin.define({
         options: { codemode: false },
         async execute(input, context) {
           await workflow.ready(context.sessionID, context.agent, (input as { revision: number }).revision)
-          return { content: "Plan ready. The user can now choose Implement." }
+          return { content: "Plan-ready signal recorded. Implement becomes available only after this planner execution succeeds." }
+        },
+      })
+      for (const role of ["quick", "deep"] as const) editor.add({
+        name: `cpd_${role}`,
+        description: role === "quick" ? "Run a bounded targeted read-only lookup." : "Run complex read-only investigation, synthesis, or review.",
+        input: {
+          type: "object", properties: { prompt: { type: "string", minLength: 1 } },
+          required: ["prompt"], additionalProperties: false,
+        },
+        options: { codemode: false },
+        async execute(input, context) {
+          const root = await localSession(context.sessionID)
+          if (root.parentID || ![agents.plan, agents.build].includes(context.agent as typeof agents.plan) ||
+              (await workflow.state(root.id)).phase === "unmanaged") throw new Error("Only a managed primary can launch helpers.")
+          await ctx.permission.assert({
+            sessionID: root.id, agent: context.agent, action: "task", resources: [agents[role]],
+            source: { type: "tool", messageID: context.messageID, id: context.id },
+          })
+          const profile = await getProfile(ctx.location.project.canonical)
+          const model = profile[role]
+          await validate(model)
+          context.signal.throwIfAborted()
+          const child = await ctx.session.create({
+            parentID: root.id, location: ctx.location, agent: agents[role], model: model as Model.Ref,
+            metadata: { cpdPlanBuildHelper: { rootSessionID: root.id, role, model: { ...model } } },
+          })
+          const stop = () => { void ctx.session.interrupt({ sessionID: child.id, resume: false }).catch(console.error) }
+          context.signal.addEventListener("abort", stop, { once: true })
+          try {
+            context.signal.throwIfAborted()
+            await ctx.session.prompt({ sessionID: child.id, text: (input as { prompt: string }).prompt })
+            await ctx.session.wait({ sessionID: child.id })
+            const finished = await localSession(child.id)
+            if (finished.outcome !== "succeeded") throw new Error(`Helper ${finished.outcome ?? "did not complete"}.`)
+            const messages = await ctx.session.context({ sessionID: child.id })
+            const content = messages.flatMap(message => message.type === "assistant"
+              ? message.content.filter(part => part.type === "text").map(part => part.text) : []).join("\n\n")
+            return { content: content || "Helper completed without a text result." }
+          } catch (error) {
+            try {
+              await ctx.session.interrupt({ sessionID: child.id, resume: false })
+              await ctx.session.wait({ sessionID: child.id })
+            } catch (stopError) {
+              throw new AggregateError([error, stopError], "Helper failed and could not be stopped.")
+            }
+            throw error
+          } finally {
+            if (context.signal.aborted) await ctx.session.interrupt({ sessionID: child.id, resume: false })
+            context.signal.removeEventListener("abort", stop)
+          }
         },
       })
     }))
@@ -166,6 +260,25 @@ export default Plugin.define({
       backToPlan: input => workflow.backToPlan(sessionID(input)),
       newPlan: () => workflow.newPlan(ctx.location.project.canonical),
     }))
-    return async () => { for (const registration of registrations.reverse()) await registration.dispose() }
-  },
-})
+    const controller = new AbortController()
+    const events = (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"],
+          signal: controller.signal,
+        })) {
+          if (event.location?.directory !== ctx.location.directory) continue
+          // state reconciles the exact captured execution/revision, not the stream's arrival order.
+          try { await workflow.state(event.data.sessionID) }
+          catch (error) { console.error("Plan & Build could not reconcile a session outcome", error) }
+        }
+      } catch (error) { if (!controller.signal.aborted) console.error("Plan & Build outcome subscription failed", error) }
+    })()
+    return async () => {
+      controller.abort()
+      await events
+      for (const registration of registrations.reverse()) await registration.dispose()
+    }
+}
+
+export default Plugin.define({ id: "cpd-plan-build", setup: setupPlanBuild })
