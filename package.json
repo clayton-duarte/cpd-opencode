@@ -1,0 +1,31 @@
+{
+  "name": "cpd-plan-build",
+  "version": "0.1.0",
+  "private": true,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "description": "Project-routed planning and implementation for OpenCode Desktop",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rpc": "./src/rpc.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
+  },
+  "files": ["src", "dist"],
+  "scripts": {
+    "build": "vite build",
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.4.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.19.1",
+    "solid-js": "1.9.19",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vite-plugin-solid": "2.11.10"
+  }
+}
