@@ -3,11 +3,14 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { createServer } from "node:http"
+import { OpenCode } from "@opencode/client"
 import { assertNativeSubagentSchema, createPreferencesStore, setupPlanBuild } from "../src/index.ts"
 import { Agent, Model, type Plugin } from "@opencode/plugin"
 import { Schema } from "effect"
 import { agents } from "../src/workflow.ts"
 import { validatePreferences, type Preferences } from "../src/profiles.ts"
+import { PlanBuild } from "../src/rpc.ts"
 
 const preferences: Preferences = {
   version: 1,
@@ -40,9 +43,13 @@ const nativeInput = {
   required: ["agent", "description", "prompt"],
 }
 async function adapter(baseSystem?: string, configuredReadRules: any[] = [], subagentInput: unknown = nativeInput) {
-  let saved = structuredClone(preferences)
+  let saved: Preferences | null = structuredClone(preferences)
+  let readFailure: unknown
   const store = {
-    async read() { return structuredClone(saved) },
+    async read() {
+      if (readFailure !== undefined) throw readFailure
+      return structuredClone(saved)
+    },
     async write(value: unknown) { saved = validatePreferences(value); return saved },
   }
   const definitions = new Map<string, any>(["plan", "build"].map(id => [
@@ -106,8 +113,22 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = [], sub
       async transform(callback: any) { callback({ add(tool: any) { tools.set(tool.name, tool) } }); return registration },
     },
     rpc: {
-      async register(_contract: any, methods: any) {
-        rpc = methods
+      async register(contract: any, methods: any) {
+        const failure = Symbol("declared RPC failure")
+        rpc = Object.fromEntries(Object.entries(methods).map(([name, handler]) => [name, async (input: unknown) => {
+          const result = await (handler as any)(input, {
+            signal: new AbortController().signal,
+            error(type: string, message: string, data: unknown) {
+              // Enforce the declared contract instead of accepting any error name/data.
+              assert.deepEqual(contract.methods[name].errors?.[type], { type: "object", additionalProperties: false })
+              assert.equal(typeof message, "string")
+              assert.deepEqual(data, {})
+              return { [failure]: true, type, message, data }
+            },
+          })
+          if (result?.[failure]) throw { type: result.type, message: result.message, data: result.data }
+          return result
+        }]))
         return { ...registration, events: { async emit(name: string, data: any) { rpcEvents.push({ name, data }) } } }
       },
     },
@@ -209,6 +230,8 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = [], sub
     addInventory(id: string, providerID = "p") { inventory.push({ providerID, id, name: id, enabled: true, variants: [{ id: "high" }] }) },
     removeInventory(id: string) { inventory = inventory.filter(model => model.id !== id) },
     corruptPreferences() { saved = { version: 9 } as unknown as Preferences },
+    clearPreferences() { saved = null },
+    failPreferencesRead(error: unknown) { readFailure = error },
     async emit(type: string, sessionID: string) {
       await new Promise<void>(resolve => {
         consumed = resolve
@@ -220,6 +243,100 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = [], sub
     },
   }
 }
+
+test("every RPC method declares an empty-data actionable error", () => {
+  for (const method of Object.values(PlanBuild.methods)) {
+    assert.deepEqual(method.errors, { action_failed: { type: "object", additionalProperties: false } })
+  }
+})
+
+test("actionable errors survive HTTP and the real Promise RPC client without side effects", async () => {
+  const f = await adapter()
+  // Only the transport is simulated: no live OpenCode server, models or preferences.
+  const server = createServer(async (request, response) => {
+    try {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(Buffer.from(chunk))
+      const { input } = JSON.parse(Buffer.concat(chunks).toString())
+      const method = new URL(request.url!, "http://localhost").pathname.split("/").at(-1)!
+      const output = await f.rpc[method](input)
+      response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ output }))
+    } catch (error) {
+      // Core's declared-error wire format; the adapter checks context.error's schema.
+      response.writeHead(400, { "content-type": "application/json" }).end(JSON.stringify({ _tag: "RpcError", ...error as object }))
+    }
+  })
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve))
+    const address = server.address() as { port: number }
+    const rpc = OpenCode.make({ baseUrl: `http://127.0.0.1:${address.port}` }).rpc(PlanBuild)
+    const native = await f.createNative()
+    f.messages.set(native.id, [{ type: "user", text: "Existing task" }])
+    const sessions = structuredClone([...f.sessions])
+    const messages = structuredClone([...f.messages])
+    const settings = await f.rpc.getSettings({})
+    await assert.rejects(rpc.saveSettings({ preferences: { version: 9 } }), {
+      type: "action_failed", message: "preferences.version must be 1", data: {},
+    })
+    assert.deepEqual(await f.rpc.getSettings({}), settings)
+    assert.deepEqual(f.rpcEvents, [])
+    await assert.rejects(rpc.startPlan({ sessionID: native.id }), {
+      type: "action_failed", message: "Start Plan requires an empty, idle, top-level conversation.", data: {},
+    })
+    assert.deepEqual([...f.messages], messages)
+    f.messages.set(native.id, [])
+    f.clearPreferences()
+    await assert.rejects(rpc.startPlan({ sessionID: native.id }), {
+      type: "action_failed", message: "Configure Plan & Build models first.", data: {},
+    })
+    await assert.rejects(rpc.newPlan({}), {
+      type: "action_failed", message: "Configure Plan & Build models first.", data: {},
+    })
+    assert.deepEqual([...f.sessions], sessions)
+    assert.deepEqual([...f.messages], [[native.id, []]])
+    assert.equal(f.launches.length, 1) // Only the test's occupied native conversation.
+    assert.deepEqual([...f.storage], [])
+    assert.deepEqual(f.requests, [])
+    assert.equal((await rpc.getState({ sessionID: native.id }) as any).phase, "unmanaged")
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()))
+    await f.cleanup()
+  }
+})
+
+test("all session RPCs preserve actionable location validation failures", async () => {
+  const f = await adapter()
+  try {
+    const native = await f.createNative()
+    f.sessions.get(native.id).location.directory = "/another-project"
+    const sessions = structuredClone([...f.sessions])
+    for (const method of ["getState", "startPlan", "implement", "backToPlan"]) {
+      await assert.rejects(f.rpc[method]({ sessionID: native.id }), {
+        type: "action_failed", message: "Open Plan & Build in the conversation's own project location.", data: {},
+      })
+    }
+    assert.deepEqual([...f.sessions], sessions)
+    assert.deepEqual([...f.storage], [])
+    assert.deepEqual(f.requests, [])
+  } finally { await f.cleanup() }
+})
+
+test("RPC failures never stringify structured errors or quote malformed settings JSON", async () => {
+  const f = await adapter()
+  try {
+    f.failPreferencesRead({ message: "credential-secret", response: { body: "credential-secret" } })
+    await assert.rejects(f.rpc.getSettings({}), {
+      type: "action_failed", message: "Plan & Build could not complete this action. Check the server log and retry.", data: {},
+    })
+    f.failPreferencesRead(new SyntaxError('Unexpected token in "credential-secret"'))
+    await assert.rejects(f.rpc.getSettings({}), {
+      type: "action_failed", message: "Plan & Build preferences contain invalid JSON. Correct the preferences file and retry.", data: {},
+    })
+    assert.deepEqual(f.requests, [])
+    assert.deepEqual([...f.storage], [])
+    assert.deepEqual(f.rpcEvents, [])
+  } finally { await f.cleanup() }
+})
 
 for (const baseSystem of [undefined, "Configured base system"]) test(`primary prompt preserved when system is ${baseSystem ?? "undefined"}`, async () => {
   const f = await adapter(baseSystem)
@@ -305,7 +422,9 @@ test("Start Plan accepts only bookkeeping-only native history, not real conversa
     assert.equal((await f.rpc.startPlan({ sessionID: native.id })).phase, "planning")
     const nonempty = await f.createNative()
     f.messages.set(nonempty.id, [{ type: "model-switched" }, { type: "user", text: "Existing task" }])
-    await assert.rejects(f.rpc.startPlan({ sessionID: nonempty.id }), /empty/)
+    await assert.rejects(f.rpc.startPlan({ sessionID: nonempty.id }), {
+      type: "action_failed", message: "Start Plan requires an empty, idle, top-level conversation.", data: {},
+    })
     assert.equal(f.sessions.get(nonempty.id).agent, "build")
   } finally { await f.cleanup() }
 })

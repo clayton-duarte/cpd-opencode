@@ -10,6 +10,7 @@ export interface AvailableModel {
 }
 export interface Settings { preferences: Preferences | null; models: AvailableModel[] }
 const empty = { type: "object", additionalProperties: false } as const
+const errors = { action_failed: empty } as const
 const session = {
   type: "object", properties: { sessionID: { type: "string", minLength: 1 } },
   required: ["sessionID"], additionalProperties: false,
@@ -39,16 +40,17 @@ export type { WorkflowState }
 export const PlanBuild = Rpc.define({
   id: "cpd-plan-build",
   methods: {
-    getSettings: { input: empty, output: settings },
+    getSettings: { input: empty, output: settings, errors },
     saveSettings: {
       input: { type: "object", properties: { preferences: {} }, required: ["preferences"], additionalProperties: false },
       output: settings,
+      errors,
     },
-    getState: { input: session, output: state },
-    startPlan: { input: session, output: state },
-    implement: { input: session, output: state },
-    backToPlan: { input: session, output: state },
-    newPlan: { input: empty, output: state },
+    getState: { input: session, output: state, errors },
+    startPlan: { input: session, output: state, errors },
+    implement: { input: session, output: state, errors },
+    backToPlan: { input: session, output: state, errors },
+    newPlan: { input: empty, output: state, errors },
   },
   events: { settingsChanged: { schema: empty } },
 })

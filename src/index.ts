@@ -1,4 +1,5 @@
 import { Plugin, Model } from "@opencode/plugin"
+import type { Rpc } from "@opencode/plugin/rpc"
 import { Schema } from "effect"
 import { mkdir, readFile, rename, writeFile, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
@@ -274,19 +275,32 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
       })
     }))
     const sessionID = (input: unknown) => (input as { sessionID: string }).sessionID
+    const actionable = <T>(run: (input: unknown) => Promise<T>) =>
+      async (input: unknown, context: { error: Rpc.ErrorFactory<typeof PlanBuild.methods.getSettings> }) => {
+        try { return await run(input) }
+        catch (error) {
+          // SDK failures can be structured objects. Never stringify them, include a stack,
+          // or forward SyntaxError messages (which can quote the settings file contents).
+          const message = error instanceof Error && error.constructor === Error && error.message.trim()
+            ? error.message
+            : error instanceof SyntaxError ? "Plan & Build preferences contain invalid JSON. Correct the preferences file and retry."
+            : "Plan & Build could not complete this action. Check the server log and retry."
+          return context.error("action_failed", message, {})
+        }
+      }
     let emitSettingsChanged = async () => {}
     const rpcRegistration = await ctx.rpc.register(PlanBuild, {
-      getSettings: () => settings(),
-      async saveSettings(input) {
+      getSettings: actionable(() => settings()),
+      saveSettings: actionable(async input => {
         await store.write((input as { preferences: unknown }).preferences)
         await emitSettingsChanged()
         return settings()
-      },
-      getState: input => workflow.state(sessionID(input)),
-      startPlan: input => workflow.startPlan(sessionID(input)),
-      implement: input => workflow.implement(sessionID(input)),
-      backToPlan: input => workflow.backToPlan(sessionID(input)),
-      newPlan: () => workflow.newPlan(ctx.location.project.canonical),
+      }),
+      getState: actionable(input => workflow.state(sessionID(input))),
+      startPlan: actionable(input => workflow.startPlan(sessionID(input))),
+      implement: actionable(input => workflow.implement(sessionID(input))),
+      backToPlan: actionable(input => workflow.backToPlan(sessionID(input))),
+      newPlan: actionable(() => workflow.newPlan(ctx.location.project.canonical)),
     })
     emitSettingsChanged = () => rpcRegistration.events.emit("settingsChanged", {})
     registrations.push(rpcRegistration)
