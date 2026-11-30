@@ -22,7 +22,8 @@ gates.
 
 ## Development
 
-Requires Node 22.18+ (CI uses Node 24).
+Requires Node 22.19+ (CI uses Node 24). The project uses npm's default peer
+dependency resolution, regardless of machine-global npm settings.
 
 ```sh
 npm ci --ignore-scripts
