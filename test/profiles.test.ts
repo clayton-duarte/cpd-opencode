@@ -82,6 +82,20 @@ test("role overrides replace entire model refs without inheriting provider or va
   assert.deepEqual(resolveProfile(input, location("app")).plan, ref("new"));
 });
 
+test("mutating resolved overrides cannot mutate input folder or repo rules", () => {
+  const checkout = location("projects", "app");
+  const input = preferences([
+    rule("folder", "folder", location("projects"), { quick: ref("folder-quick") }),
+    rule("repo", "repo", checkout, { plan: { ...ref("repo-plan"), variant: "high" } }),
+  ]);
+  const original = structuredClone(input);
+  const resolved = resolveProfile(input, checkout);
+  resolved.quick.id = "changed";
+  resolved.quick.providerID = "changed-provider";
+  resolved.plan.variant = "changed-variant";
+  assert.deepEqual(input, original);
+});
+
 test("rejects duplicate IDs and normalized kind/path pairs", () => {
   assert.throws(() => validatePreferences(preferences([
     rule("same", "folder", location("one"), {}),
@@ -153,6 +167,40 @@ test("accepts only exact provider/model identities and explicitly supported vari
   assert.doesNotThrow(() => validateResolvedModels(selected, available));
   available[0].variants = ["High"];
   assert.throws(() => validateResolvedModels(selected, available), /Unavailable/);
+});
+
+test("accepts mixed-provider profiles including shared model IDs", () => {
+  const selected: Profile = {
+    plan: { providerID: "provider-a", id: "shared-model", variant: "high" },
+    build: { providerID: "provider-b", id: "shared-model", variant: "low" },
+    quick: { providerID: "provider-b", id: "quick-model" },
+    deep: { providerID: "provider-c", id: "deep-model" },
+  };
+  const available: AvailableModel[] = [
+    { providerID: "provider-b", id: "shared-model", variants: ["low"] },
+    { providerID: "provider-a", id: "shared-model", variants: ["high"] },
+    { providerID: "provider-c", id: "deep-model" },
+    { providerID: "provider-b", id: "quick-model" },
+  ];
+  assert.doesNotThrow(() => validateResolvedModels(selected, available));
+});
+
+test("rejects case mismatches in provider and model IDs", () => {
+  for (const field of ["providerID", "id"] as const) {
+    const selected = defaults();
+    selected.plan[field] = selected.plan[field].toUpperCase();
+    assert.throws(() => validateResolvedModels(selected, inventory()), /Unavailable model for plan/);
+  }
+});
+
+test("rejects unknown variants for build, quick and deep", () => {
+  for (const role of ["build", "quick", "deep"] as const) {
+    const selected = defaults();
+    selected[role].variant = "unknown";
+    const available = inventory().map((entry) => ({ ...entry, variants: ["high"] }));
+    assert.throws(() => validateResolvedModels(selected, available),
+      new RegExp(`Unavailable model for ${role}`));
+  }
 });
 
 test("fails closed for empty inventory, unavailable roles and provider boundary mismatches", () => {
