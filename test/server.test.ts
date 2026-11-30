@@ -3,8 +3,9 @@ import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, stat } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { createPreferencesStore, setupPlanBuild } from "../src/index.ts"
-import { Agent, type Plugin } from "@opencode/plugin"
+import { assertNativeSubagentSchema, createPreferencesStore, setupPlanBuild } from "../src/index.ts"
+import { Agent, Model, type Plugin } from "@opencode/plugin"
+import { Schema } from "effect"
 import { agents } from "../src/workflow.ts"
 import { validatePreferences, type Preferences } from "../src/profiles.ts"
 
@@ -33,7 +34,12 @@ test("independent location stores share authoritative atomic preferences", async
   } finally { await rm(directory, { recursive: true, force: true }) }
 })
 
-async function adapter(baseSystem?: string, configuredReadRules: any[] = []) {
+const nativeInput = {
+  type: "object",
+  properties: Object.fromEntries(["agent", "description", "prompt", "model", "sessionID"].map(key => [key, { type: "string" }])),
+  required: ["agent", "description", "prompt"],
+}
+async function adapter(baseSystem?: string, configuredReadRules: any[] = [], subagentInput: unknown = nativeInput) {
   let saved = structuredClone(preferences)
   const store = {
     async read() { return structuredClone(saved) },
@@ -42,14 +48,19 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = []) {
   const definitions = new Map<string, any>(["plan", "build"].map(id => [
     id, { ...Agent.Info.default(Agent.ID.make(id)), system: baseSystem },
   ]))
-  const tools = new Map<string, any>()
+  const tools = new Map<string, any>([["subagent", { name: "subagent", id: "subagent", input: subagentInput }]])
   const hooks = new Map<string, (event: any) => Promise<void>>()
+  const toolHooks = new Map<string, (event: any) => Promise<void>>()
   const sessions = new Map<string, any>()
   const messages = new Map<string, any[]>()
   const storage = new Map<string, any>()
   const requests: any[] = []
   const launches: any[] = []
   const permissionChecks: any[] = []
+  const nativeDispatches: any[] = []
+  const rpcEvents: any[] = []
+  let nativeReports = 0
+  let waits = 0
   let rpc: any
   let failModelID: string | undefined
   let inventory = ["plan", "build", "quick", "deep"].map(id => ({ providerID: "p", id, name: id, enabled: true, variants: [{ id: "high" }] }))
@@ -90,9 +101,16 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = []) {
       },
     },
     tool: {
+      async list() { return [...tools.values()] },
+      async hook(name: string, callback: any) { toolHooks.set(name, callback); return registration },
       async transform(callback: any) { callback({ add(tool: any) { tools.set(tool.name, tool) } }); return registration },
     },
-    rpc: { async register(_contract: any, methods: any) { rpc = methods; return registration } },
+    rpc: {
+      async register(_contract: any, methods: any) {
+        rpc = methods
+        return { ...registration, events: { async emit(name: string, data: any) { rpcEvents.push({ name, data }) } } }
+      },
+    },
     session: {
       async hook(name: string, callback: any) { hooks.set(name, callback); return registration },
       async create(input: any) {
@@ -109,7 +127,7 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = []) {
         sessions.get(sessionID).model = structuredClone(model)
       },
       async interrupt({ sessionID }: any) { const session = sessions.get(sessionID); session.time.idle = 100; session.outcome = "interrupted" },
-      async wait() {},
+      async wait() { waits++ },
       async prompt(input: any) {
         await hooks.get("prompt")!({ ...input, prompt: { text: input.text } })
         requests.push(input)
@@ -141,7 +159,7 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = []) {
     return {
       sessionID, agent: session.agent, model: structuredClone(session.model),
       system: [{ type: "text", text: "Provider base prompt" }],
-      tools: Object.fromEntries(["read", "glob", "grep", "shell", "task", "codemode", "cpd_plan_ready", "cpd_quick", "cpd_deep"].map(id => [
+      tools: Object.fromEntries(["read", "glob", "grep", "shell", "subagent", "codemode", "cpd_plan_ready"].map(id => [
         id, { description: id, input: tools.get(id)?.input ?? {} },
       ])),
     }
@@ -152,9 +170,35 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = []) {
     const rules = [...(definitions.get(agent)?.permissions ?? []), ...(sessions.get(sessionID)?.permissions ?? [])]
     return rules.filter(rule => matches(rule.action, action) && matches(rule.resource, resource)).at(-1)?.effect ?? "ask"
   }
+  async function before(input: any, sessionID: string, codemode = false) {
+    const event = {
+      tool: "subagent", info: tools.get("subagent"), input: structuredClone(input), sessionID,
+      agent: sessions.get(sessionID).agent, codemode, id: "call", messageID: "message",
+    }
+    await toolHooks.get("execute.before")!(event)
+    return event
+  }
+  // Mock the native executor boundary. Permission enforcement/inheritance/reporting are
+  // upstream responsibilities, not duplicated by the plugin's routing hook.
+  async function dispatch(input: any, sessionID: string, codemode = false) {
+    const event = await before(input, sessionID, codemode)
+    nativeDispatches.push(structuredClone({ input: event.input, codemode }))
+    await context.permission.assert({ sessionID, agent: event.agent, action: "subagent", resources: [event.input.agent] })
+    const root = sessions.get(sessionID)
+    const child = event.input.sessionID ? sessions.get(event.input.sessionID) : await context.session.create({
+      parentID: sessionID, agent: event.input.agent, model: Model.Ref.parse(event.input.model),
+      permissions: structuredClone(root.permissions ?? []),
+    })
+    await context.session.prompt({ sessionID: child.id, text: event.input.prompt })
+    nativeReports++
+    return { content: "Native background result", sessionID: child.id }
+  }
   let cleanup = await setupPlanBuild(context as unknown as Plugin.Context, store)
   return {
-    definitions, tools, hooks, sessions, messages, storage, requests, launches, permissionChecks, request, permissionDecision,
+    definitions, tools, hooks, toolHooks, sessions, messages, storage, requests, launches, permissionChecks, request, permissionDecision,
+    nativeDispatches, rpcEvents, before, dispatch,
+    get nativeReports() { return nativeReports },
+    get waits() { return waits },
     get rpc() { return rpc },
     async cleanup() { await cleanup() },
     async reload() { await cleanup(); cleanup = await setupPlanBuild(context as unknown as Plugin.Context, store) },
@@ -162,19 +206,17 @@ async function adapter(baseSystem?: string, configuredReadRules: any[] = []) {
     failModel(id: string) { failModelID = id },
     sendPrompt(sessionID: string) { return context.session.prompt({ sessionID, text: "Manual request" }) },
     get subscribedTypes() { return subscribedTypes },
-    addInventory(id: string) { inventory.push({ providerID: "p", id, name: id, enabled: true, variants: [{ id: "high" }] }) },
+    addInventory(id: string, providerID = "p") { inventory.push({ providerID, id, name: id, enabled: true, variants: [{ id: "high" }] }) },
     removeInventory(id: string) { inventory = inventory.filter(model => model.id !== id) },
+    corruptPreferences() { saved = { version: 9 } as unknown as Preferences },
     async emit(type: string, sessionID: string) {
       await new Promise<void>(resolve => {
         consumed = resolve
         waiting!({ done: false, value: { type, location: { directory: "/project" }, data: { sessionID } } })
       })
     },
-    async launch(role: "quick" | "deep", sessionID: string) {
-      return tools.get(`cpd_${role}`).execute({ prompt: "Investigate this question" }, {
-        sessionID, agent: sessions.get(sessionID).agent, messageID: "message", id: "call",
-        signal: new AbortController().signal,
-      })
+    async launch(role: "quick" | "deep", sessionID: string, codemode = false) {
+      return dispatch({ agent: agents[role], description: "Research", prompt: "Investigate this question" }, sessionID, codemode)
     },
   }
 }
@@ -192,6 +234,8 @@ for (const baseSystem of [undefined, "Configured base system"]) test(`primary pr
     assert.match(event.system[1].text, /bounded targeted/)
     assert.match(f.definitions.get(agents.quick).description, /Bounded, targeted/)
     assert.match(f.definitions.get(agents.deep).description, /Complex.*synthesis/)
+    assert.equal(f.definitions.get(agents.quick).hidden, false)
+    assert.equal(f.definitions.get(agents.deep).mode, "subagent")
   } finally { await f.cleanup() }
 })
 test("affected-operation validation and settings writes do not mutate existing primary", async () => {
@@ -209,7 +253,7 @@ test("affected-operation validation and settings writes do not mutate existing p
     assert.deepEqual(f.sessions.get(sessionID).model, preferences.defaults.plan)
     await assert.rejects(f.launch("deep", sessionID), /Unavailable/)
     assert.equal(f.launches.length, 1)
-    assert.equal((await f.launch("quick", sessionID)).content, "Research result")
+    assert.equal((await f.launch("quick", sessionID)).content, "Native background result")
     assert.equal(f.launches[1].model.id, "new-quick")
   } finally { await f.cleanup() }
 })
@@ -229,7 +273,7 @@ test("helper launch is pinned across unrelated new conversations and cannot recu
     assert.equal(event.model.id, "quick")
     assert.deepEqual(Object.keys(event.tools), ["read", "glob", "grep"])
     assert.ok(f.definitions.get(agents.quick).permissions.some((rule: any) => rule.action === "edit" && rule.effect === "deny"))
-    await assert.rejects(f.launch("deep", childID), /managed primary/)
+    await assert.rejects(f.launch("deep", childID), /Read-only helpers/)
     assert.equal(f.permissionChecks.length, 1)
     event.model = { providerID: "other", id: "wrong" }
     await assert.rejects(f.hooks.get("context")!(event), /launch selection/)
@@ -342,5 +386,197 @@ test("adapter Start Plan model failure restores native selection and blocks manu
     await f.reload()
     await assert.rejects(f.sendPrompt(native.id), /blocked/)
     assert.equal(f.requests.length, 0)
+  } finally { await f.cleanup() }
+})
+
+const effectNativeInput = Schema.Struct({
+  agent: Agent.ID, description: Schema.String, prompt: Schema.String,
+  model: Schema.optionalKey(Schema.String), sessionID: Schema.optionalKey(Schema.String),
+})
+const standardNativeInput = {
+  "~standard": {
+    version: 1, vendor: "test",
+    validate(input: any) {
+      if (!input || ["agent", "description", "prompt"].some(key => typeof input[key] !== "string") ||
+          ["model", "sessionID"].some(key => input[key] !== undefined && typeof input[key] !== "string")) {
+        return { issues: [{ message: "Expected native subagent string fields" }] }
+      }
+      return { value: input }
+    },
+  },
+}
+for (const [name, input] of [["JSON Schema", nativeInput], ["Effect codec", effectNativeInput], ["Standard Schema", standardNativeInput]] as const) {
+  test(`native compatibility accepts documented ${name} input`, async () => {
+    const f = await adapter(undefined, [], input)
+    try {
+      const { sessionID } = await f.rpc.newPlan({})
+      await f.launch("quick", sessionID)
+      assert.equal(f.nativeDispatches[0].input.model, "p/quick")
+    } finally { await f.cleanup() }
+  })
+}
+test("genuinely incompatible native schemas fail closed", async () => {
+  await assert.rejects(assertNativeSubagentSchema({ ...nativeInput, properties: { ...nativeInput.properties, model: { type: "object" } } }), /requires.*native subagent schema/)
+  await assert.rejects(assertNativeSubagentSchema({
+    "~standard": { validate(input: any) { const { model, ...value } = input; return { value } } },
+  }), /requires.*native subagent schema/)
+  await assert.rejects(assertNativeSubagentSchema({
+    "~standard": { validate(input: any) { return { value: input } } },
+  }), /requires.*native subagent schema/)
+  await assert.rejects(adapter(undefined, [], {}), /requires.*native subagent schema/)
+})
+test("unsupported refreshed Code Mode schema blocks helper dispatch", async () => {
+  const f = await adapter()
+  try {
+    const { sessionID } = await f.rpc.newPlan({})
+    f.tools.get("subagent").options = {
+      codemode: { input: { ...nativeInput, properties: { ...nativeInput.properties, model: { type: "object" } } } },
+    }
+    await assert.rejects(f.launch("quick", sessionID, true), /requires.*native subagent schema/)
+    assert.equal(f.nativeDispatches.length, 0)
+  } finally { await f.cleanup() }
+})
+for (const codemode of [false, true]) test(`native ${codemode ? "Code Mode" : "direct"} dispatch injects cross-provider model and retains upstream reporting`, async () => {
+  const f = await adapter()
+  try {
+    const { sessionID } = await f.rpc.newPlan({})
+    const changed = structuredClone(preferences)
+    changed.defaults.quick = { providerID: "remote", id: "researcher", variant: "high" }
+    f.addInventory("researcher", "remote")
+    await f.rpc.saveSettings({ preferences: changed })
+    const result = await f.dispatch({
+      agent: agents.quick, description: "Investigate", prompt: "Question", model: "wrong/provider",
+    }, sessionID, codemode)
+    assert.equal(f.nativeDispatches[0].input.model, "remote/researcher#high")
+    assert.equal(f.nativeDispatches[0].codemode, codemode)
+    assert.deepEqual(f.sessions.get(result.sessionID).model, changed.defaults.quick)
+    assert.deepEqual(f.sessions.get(sessionID).model, preferences.defaults.plan)
+    assert.equal(f.sessions.get(result.sessionID).metadata, undefined)
+    assert.equal(f.nativeReports, 1)
+    assert.equal(f.waits, 0)
+    assert.equal(f.tools.has("cpd_quick"), false)
+    assert.equal(f.tools.has("cpd_deep"), false)
+  } finally { await f.cleanup() }
+})
+test("native follow-up pins stored child model and rejects cross-parent or cross-agent continuation", async () => {
+  const f = await adapter()
+  try {
+    const first = await f.rpc.newPlan({})
+    const child = await f.launch("quick", first.sessionID)
+    const changed = structuredClone(preferences)
+    changed.defaults.quick = { providerID: "remote", id: "new-quick" }
+    f.addInventory("new-quick", "remote")
+    await f.rpc.saveSettings({ preferences: changed })
+    const second = await f.rpc.newPlan({})
+    const input = {
+      agent: agents.quick, description: "Follow up", prompt: "Question", sessionID: child.sessionID,
+      model: "remote/new-quick",
+    }
+    const routed = await f.before(input, first.sessionID, true)
+    assert.equal(routed.input.model, "p/quick")
+    await assert.rejects(f.before(input, second.sessionID), /belong to this primary/)
+    await assert.rejects(f.before({ ...input, agent: agents.deep }, first.sessionID), /same agent/)
+    const count = f.launches.length
+    await f.dispatch(input, first.sessionID)
+    assert.equal(f.launches.length, count)
+    assert.equal(f.nativeReports, 2)
+    assert.equal(f.waits, 0)
+    delete f.sessions.get(child.sessionID).model
+    await assert.rejects(f.before(input, first.sessionID), /stored model/)
+  } finally { await f.cleanup() }
+})
+test("unavailable helper model blocks before the native executor, permissions or child creation", async () => {
+  const f = await adapter()
+  try {
+    const { sessionID } = await f.rpc.newPlan({})
+    f.removeInventory("deep")
+    await assert.rejects(f.launch("deep", sessionID, true), /Unavailable/)
+    assert.equal(f.nativeDispatches.length, 0)
+    assert.equal(f.permissionChecks.length, 0)
+    assert.equal(f.launches.length, 1)
+    assert.equal(f.requests.length, 0)
+  } finally { await f.cleanup() }
+})
+test("native ask rules remain at the executor boundary, not bypassed or checked twice by routing", async () => {
+  const f = await adapter()
+  try {
+    const { sessionID } = await f.rpc.newPlan({})
+    f.sessions.get(sessionID).permissions = [{ action: "subagent", resource: agents.quick, effect: "ask" }]
+    await assert.rejects(f.launch("quick", sessionID), /Permission approval required/)
+    assert.equal(f.nativeDispatches.length, 1)
+    assert.equal(f.permissionChecks.length, 1)
+    assert.equal(f.launches.length, 1)
+    assert.equal(f.nativeReports, 0)
+  } finally { await f.cleanup() }
+})
+test("non-CPD native subagent calls are untouched and helper context is fail-closed", async () => {
+  const f = await adapter()
+  try {
+    const native = await f.createNative()
+    const input = { agent: "explore", description: "Original", prompt: "Original", model: "original/model" }
+    assert.deepEqual((await f.before(input, native.id, true)).input, input)
+    f.sessions.get(native.id).agent = agents.quick
+    await assert.rejects(f.hooks.get("context")!(f.request(native.id)), /native child session/)
+  } finally { await f.cleanup() }
+})
+test("helper execution guard enforces read-only/no-recursion even when session permissions allow everything", async () => {
+  const f = await adapter()
+  try {
+    const { sessionID } = await f.rpc.newPlan({})
+    f.sessions.get(sessionID).permissions = [{ action: "*", resource: "*", effect: "allow" }]
+    const child = await f.launch("quick", sessionID)
+    for (const tool of ["shell", "write", "patch", "edit", "execute", "subagent"]) {
+      await assert.rejects(f.toolHooks.get("execute.before")!({
+        tool, agent: agents.quick, sessionID: child.sessionID, codemode: true, input: { agent: "general" },
+      }), /Read-only helpers/)
+    }
+    await f.toolHooks.get("execute.before")!({ tool: "read", agent: agents.quick, sessionID: child.sessionID, input: { path: "src/index.ts" } })
+  } finally { await f.cleanup() }
+})
+test("settingsChanged refreshes ready preview while building preview stays pinned to the actual model", async () => {
+  const f = await adapter()
+  try {
+    const { sessionID } = await f.rpc.newPlan({})
+    const session = f.sessions.get(sessionID)
+    session.time.busy = 10
+    const request = f.request(sessionID)
+    await f.hooks.get("context")!(request)
+    const revision = (request.tools.cpd_plan_ready.input as any).properties.revision.const
+    await f.tools.get("cpd_plan_ready").execute({ revision }, { sessionID, agent: agents.plan })
+    session.time.idle = 20; session.outcome = "succeeded"
+    await f.emit("session.execution.succeeded", sessionID)
+    const changed = structuredClone(preferences)
+    changed.defaults.build = { providerID: "remote", id: "builder", variant: "high" }
+    f.addInventory("builder", "remote")
+    await f.rpc.saveSettings({ preferences: changed })
+    assert.deepEqual(f.rpcEvents, [{ name: "settingsChanged", data: {} }])
+    assert.deepEqual((await f.rpc.getState({ sessionID })).implementationModel, changed.defaults.build)
+    assert.deepEqual(session.model, preferences.defaults.plan)
+    const building = await f.rpc.implement({ sessionID })
+    assert.deepEqual(building.implementationModel, changed.defaults.build)
+    changed.defaults.build = { providerID: "p", id: "build" }
+    await f.rpc.saveSettings({ preferences: changed })
+    assert.deepEqual((await f.rpc.getState({ sessionID })).implementationModel, { providerID: "remote", id: "builder", variant: "high" })
+    f.corruptPreferences()
+    assert.deepEqual((await f.rpc.getState({ sessionID })).implementationModel, session.model)
+    const stopped = await f.rpc.backToPlan({ sessionID })
+    assert.ok(stopped.error)
+  } finally { await f.cleanup() }
+})
+test("bad planning preview settings do not hide state or silently select a fallback", async () => {
+  const f = await adapter()
+  try {
+    const { sessionID } = await f.rpc.newPlan({})
+    const original = structuredClone(f.sessions.get(sessionID).model)
+    f.corruptPreferences()
+    const state = await f.rpc.getState({ sessionID })
+    assert.equal(state.phase, "planning")
+    assert.equal(state.implementationModel, null)
+    assert.ok(state.error)
+    assert.deepEqual(f.sessions.get(sessionID).model, original)
+    const result = await f.rpc.backToPlan({ sessionID })
+    assert.ok(result.error)
+    assert.deepEqual(f.sessions.get(sessionID).model, original)
+    assert.equal(f.rpcEvents.length, 0)
   } finally { await f.cleanup() }
 })

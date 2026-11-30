@@ -97,7 +97,9 @@ export function createWorkflow(host: WorkflowHost) {
     const record = managed.get(sessionID)
     let implementationModel: ModelRef | null = null
     let settingsError: string | undefined
-    if (record) {
+    if (record?.phase === "building") {
+      implementationModel = session.model ?? null
+    } else if (record) {
       try { implementationModel = (await host.profile(session.canonicalDirectory)).build }
       catch (error) { settingsError = error instanceof Error ? error.message : String(error) }
     }

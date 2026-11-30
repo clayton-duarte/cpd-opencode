@@ -50,5 +50,5 @@ export const PlanBuild = Rpc.define({
     backToPlan: { input: session, output: state },
     newPlan: { input: empty, output: state },
   },
-  events: {},
+  events: { settingsChanged: { schema: empty } },
 })

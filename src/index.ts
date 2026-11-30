@@ -1,5 +1,5 @@
-import { Plugin } from "@opencode/plugin"
-import type { Model } from "@opencode/plugin"
+import { Plugin, Model } from "@opencode/plugin"
+import { Schema } from "effect"
 import { mkdir, readFile, rename, writeFile, unlink } from "node:fs/promises"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
@@ -29,6 +29,50 @@ export function createPreferencesStore(file = join(process.env.XDG_CONFIG_HOME |
       return preferences
     },
   }
+}
+
+export async function assertNativeSubagentSchema(input: unknown) {
+  const incompatible = () => new Error("Plan & Build requires the SDK 2.4 native subagent schema: agent/description/prompt strings and optional model/sessionID strings. Helpers are unavailable; no fallback was selected.")
+  let schema: any
+  const standard = (input as any)?.["~standard"]
+  if (!Schema.isSchema(input) && typeof standard?.validate === "function") {
+    const sample = {
+      agent: agents.quick, description: "Schema compatibility check", prompt: "Schema compatibility check",
+      model: "opencode/compatibility-check#variant", sessionID: "ses_00000000000000000000000000",
+    }
+    try {
+      const result = await standard.validate(sample)
+      if (result.issues || !result.value || Object.entries(sample).some(([key, value]) => result.value[key] !== value)) throw incompatible()
+      const invalid = await standard.validate({ ...sample, model: {} })
+      if (!invalid.issues?.length) throw incompatible()
+      return
+    } catch { throw incompatible() }
+  }
+  try {
+    schema = Schema.isSchema(input)
+      ? Schema.toJsonSchemaDocument(input, { referencePolicy: () => undefined }).schema
+      : input
+  } catch { throw incompatible() }
+  if (!schema || schema.type !== "object" || !Array.isArray(schema.required)) throw incompatible()
+  for (const key of ["agent", "description", "prompt"]) {
+    if (!schema.required.includes(key) || schema.properties?.[key]?.type !== "string") throw incompatible()
+  }
+  if (schema.required.some((key: string) => !["agent", "description", "prompt"].includes(key))) throw incompatible()
+  for (const key of ["model", "sessionID"]) {
+    const field = schema.properties?.[key]
+    // Effect's JSON codec represents optional strings as string | null.
+    if (field?.type !== "string" && !(Array.isArray(field?.anyOf) &&
+        field.anyOf.some((item: any) => item.type === "string") &&
+        field.anyOf.every((item: any) => item.type === "string" || item.type === "null"))) throw incompatible()
+  }
+}
+function nativeModel(ref: ModelRef) {
+  const value = `${ref.providerID}/${ref.id}${ref.variant ? `#${ref.variant}` : ""}`
+  const parsed = Model.Ref.parse(value)
+  if (parsed.providerID !== ref.providerID || parsed.id !== ref.id || parsed.variant !== ref.variant) {
+    throw new Error("The selected model cannot be represented by the native subagent model reference. No fallback was selected.")
+  }
+  return value
 }
 
 export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferencesStore()) {
@@ -65,18 +109,16 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
           if (primary && base) {
             agent.permissions = structuredClone(base.permissions)
             agent.system = base.system
-            if (primary) {
-              agent.request = structuredClone(base.request)
-              agent.steps = base.steps
-              agent.color = base.color
-            }
+            agent.request = structuredClone(base.request)
+            agent.steps = base.steps
+            agent.color = base.color
           }
           agent.mode = primary ? "primary" : "subagent"
           agent.description = primary ? `Project ${role} workflow` : role === "quick"
             ? "Bounded, targeted read-only lookup of a specific fact, symbol, or small set of files"
             : "Complex read-only investigation, synthesis across sources, or detailed review"
-          // Child creation supplies an explicit model; never cache a location-wide helper model.
-          if (!primary) { delete agent.model; agent.hidden = true }
+          // Native child creation supplies an explicit model; never cache a location-wide helper model.
+          if (!primary) { delete agent.model; agent.hidden = false }
           if (!primary) {
             agent.system = "Research the delegated question and report findings. Do not edit files, execute shell commands, or delegate to another agent."
             // Keep Core defaults and configured read restrictions (including .env asks).
@@ -88,6 +130,15 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
         })
       }
     }))
+    const nativeSubagent = (await ctx.tool.list()).find(tool => tool.id === "subagent")
+    if (!nativeSubagent) throw new Error("Plan & Build requires the native subagent tool; helpers cannot be routed on this server.")
+    const checkSubagent = async (tool: typeof nativeSubagent) => {
+      await assertNativeSubagentSchema(tool.input)
+      if (typeof tool.options?.codemode === "object" && tool.options.codemode.input) {
+        await assertNativeSubagentSchema(tool.options.codemode.input)
+      }
+    }
+    await checkSubagent(nativeSubagent)
     const workflow = createWorkflow({
       async inspect(sessionID) {
         const session = await localSession(sessionID)
@@ -142,35 +193,27 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
     registrations.push(await ctx.session.hook("context", async event => {
       const helper = event.agent === agents.quick || event.agent === agents.deep
       const primary = event.agent === agents.plan || event.agent === agents.build
-      let managedPrimary = false
       if (primary) {
         await workflow.assertRunnable(event.sessionID)
         const state = await workflow.state(event.sessionID)
         if (state.phase !== "unmanaged") {
-          managedPrimary = true
           event.system.push({
             type: "text",
-            text: "Use cpd_quick for bounded targeted lookups or cpd_deep for complex investigation, synthesis, and review. Both are generic read-only helpers." +
+            text: "Use the native subagent tool with agent cpd-quick for bounded targeted lookups or cpd-deep for complex investigation, synthesis, and review. Both are generic read-only helpers; native subagent background execution and reporting apply." +
               (event.agent === agents.plan ? "\nWhen the plan is actionable, call cpd_plan_ready with the revision in its schema. Readiness is provisional until this execution finishes successfully." : ""),
           })
         }
       }
-      if (!managedPrimary) {
-        delete event.tools.cpd_quick
-        delete event.tools.cpd_deep
-      }
       if (helper) {
         const session = await localSession(event.sessionID)
-        const role = event.agent === agents.quick ? "quick" : "deep"
-        const provenance = session.metadata?.cpdPlanBuildHelper as { rootSessionID?: string; role?: string; model?: ModelRef } | undefined
-        if (!provenance?.rootSessionID || provenance.role !== role || session.parentID !== provenance.rootSessionID || !provenance.model) {
-          throw new Error("Launch helpers through cpd_quick or cpd_deep; direct delegation has no pinned model.")
+        if (!session.parentID || session.agent !== event.agent || !session.model) {
+          throw new Error("Helpers require a native child session with an explicit stored agent and model.")
         }
-        const root = await localSession(provenance.rootSessionID)
+        const root = await localSession(session.parentID)
         if (root.parentID || (await workflow.state(root.id)).phase === "unmanaged") throw new Error("Helper parent is not a managed primary conversation.")
-        await validate(provenance.model)
-        if (event.model.providerID !== provenance.model.providerID || event.model.id !== provenance.model.id ||
-            event.model.variant !== provenance.model.variant) throw new Error("Helper model differs from its launch selection; request blocked.")
+        await validate(session.model)
+        if (event.model.providerID !== session.model.providerID || event.model.id !== session.model.id ||
+            event.model.variant !== session.model.variant) throw new Error("Helper model differs from its stored launch selection; request blocked.")
         // Tool snapshot restriction also blocks shell, Code Mode and recursive delegation.
         for (const tool of Object.keys(event.tools)) if (!["read", "glob", "grep"].includes(tool)) delete event.tools[tool]
       }
@@ -182,6 +225,37 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
           required: ["revision"], additionalProperties: false,
         }
       }
+    }))
+    registrations.push(await ctx.tool.hook("execute.before", async event => {
+      if (event.agent === agents.quick || event.agent === agents.deep) {
+        if (!["read", "glob", "grep"].includes(event.tool)) throw new Error("Read-only helpers cannot mutate files, execute commands, or delegate.")
+        return
+      }
+      if (event.tool !== "subagent" || !event.input || typeof event.input !== "object") return
+      const input = event.input as { agent?: string; model?: string; sessionID?: string }
+      if (input.agent !== agents.quick && input.agent !== agents.deep) return
+      if (!event.info) throw new Error("Native subagent tool schema is unavailable; helper dispatch was blocked.")
+      await checkSubagent({ ...event.info, id: "subagent" })
+      const root = await localSession(event.sessionID)
+      if (root.parentID || root.agent !== event.agent || ![agents.plan, agents.build].includes(event.agent as typeof agents.plan) ||
+          (await workflow.state(root.id)).phase === "unmanaged") throw new Error("Only a managed primary can launch helpers.")
+      await workflow.assertRunnable(root.id)
+      let model: ModelRef
+      if (input.sessionID !== undefined) {
+        if (typeof input.sessionID !== "string" || !input.sessionID) throw new Error("Invalid native helper follow-up session ID.")
+        const child = await localSession(input.sessionID)
+        if (child.parentID !== root.id || child.agent !== input.agent || !child.model) {
+          throw new Error("Helper follow-up must belong to this primary and retain the same agent and stored model.")
+        }
+        model = child.model
+      } else {
+        const profile = await getProfile(ctx.location.project.canonical)
+        model = profile[input.agent === agents.quick ? "quick" : "deep"]
+      }
+      await validate(model)
+      input.model = nativeModel(model)
+      // Do not execute or report the child ourselves. Core owns permissions, inheritance,
+      // background execution and results for direct calls and Code Mode alike.
     }))
     registrations.push(await ctx.tool.transform(editor => {
       editor.add({
@@ -197,66 +271,14 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
           return { content: "Plan-ready signal recorded. Implement becomes available only after this planner execution succeeds." }
         },
       })
-      for (const role of ["quick", "deep"] as const) editor.add({
-        name: `cpd_${role}`,
-        description: role === "quick" ? "Run a bounded targeted read-only lookup." : "Run complex read-only investigation, synthesis, or review.",
-        input: {
-          type: "object", properties: { prompt: { type: "string", minLength: 1 } },
-          required: ["prompt"], additionalProperties: false,
-        },
-        options: { codemode: false },
-        async execute(input, context) {
-          const root = await localSession(context.sessionID)
-          if (root.parentID || ![agents.plan, agents.build].includes(context.agent as typeof agents.plan) ||
-              (await workflow.state(root.id)).phase === "unmanaged") throw new Error("Only a managed primary can launch helpers.")
-          await ctx.permission.assert({
-             sessionID: root.id, agent: context.agent, action: "subagent", resources: [agents[role]], save: [agents[role]],
-            source: { type: "tool", messageID: context.messageID, id: context.id },
-          })
-          const profile = await getProfile(ctx.location.project.canonical)
-          const model = profile[role]
-          await validate(model)
-          context.signal.throwIfAborted()
-          // Session rules override agent rules. Read them again after approval/model validation,
-          // and pass an independent launch-time snapshot instead of assuming create(parentID) inherits them.
-          const launchRoot = await localSession(root.id)
-          const child = await ctx.session.create({
-            parentID: root.id, location: ctx.location, agent: agents[role], model: model as Model.Ref,
-            permissions: structuredClone(launchRoot.permissions ?? []),
-            metadata: { cpdPlanBuildHelper: { rootSessionID: root.id, role, model: { ...model } } },
-          })
-          const stop = () => { void ctx.session.interrupt({ sessionID: child.id, resume: false }).catch(console.error) }
-          context.signal.addEventListener("abort", stop, { once: true })
-          try {
-            context.signal.throwIfAborted()
-            await ctx.session.prompt({ sessionID: child.id, text: (input as { prompt: string }).prompt })
-            await ctx.session.wait({ sessionID: child.id })
-            const finished = await localSession(child.id)
-            if (finished.outcome !== "succeeded") throw new Error(`Helper ${finished.outcome ?? "did not complete"}.`)
-            const messages = await ctx.session.context({ sessionID: child.id })
-            const content = messages.flatMap(message => message.type === "assistant"
-              ? message.content.filter(part => part.type === "text").map(part => part.text) : []).join("\n\n")
-            return { content: content || "Helper completed without a text result." }
-          } catch (error) {
-            try {
-              await ctx.session.interrupt({ sessionID: child.id, resume: false })
-              await ctx.session.wait({ sessionID: child.id })
-            } catch (stopError) {
-              throw new AggregateError([error, stopError], "Helper failed and could not be stopped.")
-            }
-            throw error
-          } finally {
-            if (context.signal.aborted) await ctx.session.interrupt({ sessionID: child.id, resume: false })
-            context.signal.removeEventListener("abort", stop)
-          }
-        },
-      })
     }))
     const sessionID = (input: unknown) => (input as { sessionID: string }).sessionID
-    registrations.push(await ctx.rpc.register(PlanBuild, {
+    let emitSettingsChanged = async () => {}
+    const rpcRegistration = await ctx.rpc.register(PlanBuild, {
       getSettings: () => settings(),
       async saveSettings(input) {
         await store.write((input as { preferences: unknown }).preferences)
+        await emitSettingsChanged()
         return settings()
       },
       getState: input => workflow.state(sessionID(input)),
@@ -264,7 +286,9 @@ export async function setupPlanBuild(ctx: Plugin.Context, store = createPreferen
       implement: input => workflow.implement(sessionID(input)),
       backToPlan: input => workflow.backToPlan(sessionID(input)),
       newPlan: () => workflow.newPlan(ctx.location.project.canonical),
-    }))
+    })
+    emitSettingsChanged = () => rpcRegistration.events.emit("settingsChanged", {})
+    registrations.push(rpcRegistration)
     const controller = new AbortController()
     const events = (async () => {
       try {
